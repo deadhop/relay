@@ -115,7 +115,9 @@ in Docker, the trusted proxy is Traefik's container address. Configs: deployment
   admin-only relay, set it as the admin key's relay there, and keep one other relay for the
   admin key until this one has proved itself.
 - **Dashboard and checkout:** add the same URL to `relays` in the dashboard's `config.json`, or
-  to the relays a checkout passes to `@deadhop/client`. With deadhop/stack's Compose file,
+  to the relays a checkout passes to `@deadhop/client`. They must answer the relay's NIP-42 AUTH
+  challenge as their own key: a reply reaches only the connection authenticated as the key it
+  is addressed to. With deadhop/stack's Compose file,
   `config.json` is written at every start: set `DEADHOP_DASHBOARD_RELAYS` (and
   `DEADHOP_DASHBOARD_ADMIN_RELAYS` for the admin key) in its `.env` instead.
 
@@ -137,7 +139,8 @@ works through this relay (`DEADHOP_RELAY_ALLOW_PROBE`, on by default).
 ## Public mode
 
 `DEADHOP_RELAY_PUBLIC=on` makes it a public ContextVM relay: it carries ContextVM traffic for
-any key under public limits, and whitelisted keys keep their privileges. Only do this when the
+any key under public limits, and whitelisted keys keep their privileges. Messages still reach
+only the connection authenticated as their recipient. Only do this when the
 user wants to run a relay for others; read security.md#public-mode with them first.
 
 ## Tor, I2P and FIPS

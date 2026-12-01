@@ -1,5 +1,6 @@
-//! The in-memory store: gift wraps for a while, announcements until replaced,
-//! and ephemeral messages nobody was subscribed to, for a few seconds.
+//! The in-memory store: announcements until replaced, ephemeral messages
+//! nobody was subscribed to for a few seconds, and in public mode persistent
+//! gift wraps between keys that are not whitelisted, for a while.
 //!
 //! Events written by unauthenticated clients have their own budget, so a
 //! flood of them can never push out what a whitelisted key wrote. In public
@@ -9,10 +10,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::event::{Event, Key};
+use crate::event::{Event, Key, MESSAGE_KINDS};
 use crate::filter::Filter;
 
-/// Who wrote an event, which decides who may read it.
+/// Who wrote an event, which decides where it is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writer {
     /// A whitelisted key, or a connection authenticated as one.
@@ -22,15 +23,18 @@ pub enum Writer {
     /// deadhop's relay health check.
     Probe,
     /// Public mode: a key that is not whitelisted, to another such key (or
-    /// its own announcement). Anyone may read it, as on any open relay.
+    /// its own announcement). Only its recipient may read a message;
+    /// anyone may read an announcement.
     Open,
 }
 
 impl Writer {
-    /// Whether a connection authenticated as `authed` may receive an event
-    /// addressed to `recipients`.
-    pub fn may_read(self, recipients: &[Key], authed: &[Key]) -> bool {
-        self != Writer::Public || recipients.iter().any(|p| authed.contains(p))
+    /// Whether a connection that proved the keys `readers` (NIP-42) may
+    /// receive `e`, addressed to `recipients`. A ContextVM message or gift
+    /// wrap, request or reply, goes only to a connection that proved one of
+    /// its recipients; announcements and the health check go to anyone.
+    pub fn may_read(self, e: &Event, recipients: &[Key], readers: &[Key]) -> bool {
+        self == Writer::Probe || !MESSAGE_KINDS.contains(&e.kind) || recipients.iter().any(|p| readers.contains(p))
     }
 }
 
@@ -174,9 +178,9 @@ impl Store {
         self.len() == 0
     }
 
-    /// Events matching any of `filters` that a connection authenticated as
-    /// `authed` may read, newest first, at most `limit`.
-    pub fn query(&self, filters: &[Filter], authed: &[Key], now: u64, limit: usize) -> Vec<Arc<Event>> {
+    /// Events matching any of `filters` that a connection that proved the
+    /// keys `readers` may read, newest first, at most `limit`.
+    pub fn query(&self, filters: &[Filter], readers: &[Key], now: u64, limit: usize) -> Vec<Arc<Event>> {
         let mut out: Vec<Arc<Event>> = self
             .trusted
             .iter()
@@ -184,7 +188,7 @@ impl Store {
             .chain(self.open.iter())
             .chain(self.replaceable.values())
             .filter(|s| s.expires > now && filters.iter().any(|f| f.matches(&s.event)))
-            .filter(|s| s.writer.may_read(&s.event.recipients(), authed))
+            .filter(|s| s.writer.may_read(&s.event, &s.event.recipients(), readers))
             .map(|s| s.event.clone())
             .collect();
         out.sort_by_key(|e| std::cmp::Reverse(e.created_at));
@@ -197,7 +201,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::event::tests::signed;
-    use crate::event::{EPHEMERAL_GIFT_WRAP, GIFT_WRAP};
+    use crate::event::{CTXVM, EPHEMERAL_GIFT_WRAP, GIFT_WRAP};
     use nostr_sdk::prelude::{Keys, Tag};
     use serde_json::json;
 
@@ -228,7 +232,7 @@ mod tests {
     fn public_writes_are_read_only_by_their_recipient() {
         let service = Keys::generate();
         let mut st = Store::new(10, 10, 10);
-        let e = wrap(&service, GIFT_WRAP);
+        let e = wrap(&service, EPHEMERAL_GIFT_WRAP);
         st.insert(e.clone(), Writer::Public, 100);
         assert!(st.query(&to(&service), &[], 0, 10).is_empty(), "not authenticated");
         assert!(st.query(&to(&service), &[[7; 32]], 0, 10).is_empty(), "someone else");
@@ -253,33 +257,39 @@ mod tests {
         let reply = wrap(&client, EPHEMERAL_GIFT_WRAP);
         st.insert(reply.clone(), Writer::Trusted, 100);
         for _ in 0..10 {
-            st.insert(wrap(&service, GIFT_WRAP), Writer::Public, 100);
+            st.insert(wrap(&service, EPHEMERAL_GIFT_WRAP), Writer::Public, 100);
         }
         assert_eq!(st.len(), 3);
-        assert_eq!(st.query(&to(&client), &[], 0, 10), vec![reply]);
-        st.insert(wrap(&client, GIFT_WRAP), Writer::Probe, 100);
-        st.insert(wrap(&client, GIFT_WRAP), Writer::Trusted, 100);
-        assert_eq!(st.query(&to(&client), &[], 0, 10).len(), 2, "capped at 2");
-        assert_eq!(st.query(&to(&client), &[], 0, 1).len(), 1, "limit");
+        let c = [client.public_key().to_bytes()];
+        assert_eq!(st.query(&to(&client), &c, 0, 10), vec![reply]);
+        assert!(st.query(&to(&client), &[], 0, 10).is_empty(), "only for the client");
+        st.insert(wrap(&client, CTXVM), Writer::Probe, 100);
+        st.insert(wrap(&client, EPHEMERAL_GIFT_WRAP), Writer::Trusted, 100);
+        assert_eq!(st.query(&to(&client), &c, 0, 10).len(), 2, "capped at 2");
+        assert_eq!(st.query(&to(&client), &c, 0, 1).len(), 1, "limit");
+        assert_eq!(st.query(&to(&client), &[], 0, 10).len(), 1, "a health check, to anyone");
     }
 
     #[test]
-    fn open_writes_are_read_by_anyone_and_evict_only_each_other() {
+    fn open_writes_are_read_only_by_their_recipient_and_evict_only_each_other() {
         let service = Keys::generate();
         let client = Keys::generate();
+        let c = [client.public_key().to_bytes()];
         let mut st = Store::new(1, 1, 2);
-        let reply = wrap(&client, GIFT_WRAP);
+        let reply = wrap(&client, EPHEMERAL_GIFT_WRAP);
         st.insert(reply.clone(), Writer::Trusted, 100);
-        let request = wrap(&service, GIFT_WRAP);
+        let request = wrap(&service, EPHEMERAL_GIFT_WRAP);
         st.insert(request.clone(), Writer::Public, 100);
         let open = wrap(&client, GIFT_WRAP);
         st.insert(open.clone(), Writer::Open, 100);
-        assert!(st.query(&to(&client), &[], 0, 10).contains(&open), "no AUTH needed");
+        assert!(st.query(&to(&client), &[], 0, 10).is_empty(), "AUTH needed");
+        assert!(st.query(&to(&client), &[[7; 32]], 0, 10).is_empty(), "as the recipient");
+        assert!(st.query(&to(&client), &c, 0, 10).contains(&open));
         for _ in 0..10 {
             st.insert(wrap(&Keys::generate(), GIFT_WRAP), Writer::Open, 100);
         }
         assert_eq!(st.len(), 4, "1 trusted + 1 public + 2 open");
-        assert_eq!(st.query(&to(&client), &[], 0, 10), vec![reply]);
+        assert_eq!(st.query(&to(&client), &c, 0, 10), vec![reply]);
         assert_eq!(
             st.query(&to(&service), &[service.public_key().to_bytes()], 0, 10),
             vec![request]

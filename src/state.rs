@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::config::Config;
-use crate::event::{leading_zero_bits, Event, Key, ANNOUNCE_KINDS, AUTH, CTXVM, MESSAGE_KINDS};
+use crate::event::{leading_zero_bits, Event, Key, ANNOUNCE_KINDS, AUTH, CTXVM, GIFT_WRAP, MESSAGE_KINDS};
 use crate::filter::Filter;
 use crate::hub::{Conn, Hub};
 use crate::limits::{unix_now, Bucket, Origin, Origins};
@@ -158,6 +158,17 @@ impl Shared {
             return refuse(
                 Reason::Blocked,
                 "blocked: this relay carries deadhop ContextVM messages only",
+            );
+        }
+        // Persistent gift wraps are kept by the relays that take them, so a
+        // copy could be decrypted if a key ever leaked. deadhop's services
+        // speak only the ephemeral kind.
+        if e.kind == GIFT_WRAP
+            && (by_whitelisted || !authed.is_empty() || e.recipients().iter().any(|p| wl.contains(p)))
+        {
+            return refuse(
+                Reason::Blocked,
+                "blocked: this relay does not carry persistent gift wraps (kind 1059) for its keys; send kind 21059",
             );
         }
         if by_whitelisted || !authed.is_empty() {
@@ -318,7 +329,7 @@ impl Shared {
     /// Stored events for a new subscription.
     /// A connection authenticated as a whitelisted key gets everything kept
     /// for it (requests held while it was away), not just the newest few.
-    pub fn query(&self, filters: &[Filter], authed: &[Key]) -> Vec<Arc<Event>> {
+    pub fn query(&self, filters: &[Filter], authed: &[Key], readers: &[Key]) -> Vec<Arc<Event>> {
         let max = if authed.is_empty() {
             self.cfg.limits.max_limit
         } else {
@@ -329,7 +340,7 @@ impl Shared {
             .map(|f| f.limit.unwrap_or(max).min(max))
             .max()
             .unwrap_or(max);
-        lock(&self.store).query(filters, authed, unix_now(), limit)
+        lock(&self.store).query(filters, readers, unix_now(), limit)
     }
 
     /// Check a NIP-42 AUTH event. `hosts` are the names this connection may
@@ -434,7 +445,7 @@ pub(crate) mod tests {
 
         // Requests to a whitelisted key are public writes; replies need the service.
         assert_eq!(
-            verdict(&s, &signed(&client, GIFT_WRAP, "r", to_service.clone()), &[]),
+            verdict(&s, &signed(&client, EPHEMERAL_GIFT_WRAP, "r", to_service.clone()), &[]),
             Ok(Writer::Public)
         );
         assert_eq!(
@@ -462,13 +473,31 @@ pub(crate) mod tests {
             .unwrap_err()
             .starts_with("blocked:"));
 
+        // Persistent gift wraps never go to, from or for a whitelisted key.
+        let blocked =
+            "blocked: this relay does not carry persistent gift wraps (kind 1059) for its keys; send kind 21059";
+        let k = service.public_key().to_bytes();
+        let gw = |by: &Keys, to: &[Tag]| signed(by, GIFT_WRAP, "r", to.to_vec());
+        assert_eq!(verdict(&s, &gw(&client, &to_service), &[]), Err(blocked.into()));
+        assert_eq!(verdict(&s, &gw(&service, &to_client), &[]), Err(blocked.into()));
+        assert_eq!(
+            verdict(&s, &gw(&Keys::generate(), &to_client), &[k]),
+            Err(blocked.into())
+        );
+        assert!(
+            verdict(&s, &gw(&Keys::generate(), &to_client), &[])
+                .unwrap_err()
+                .starts_with("auth-required:"),
+            "between other keys, the usual rules"
+        );
+
         // Times.
         let future = at(&client, GIFT_WRAP, "r", to_service.clone(), now + 3600);
         assert!(verdict(&s, &future, &[]).unwrap_err().contains("ahead"));
-        let old = at(&client, GIFT_WRAP, "r", to_service.clone(), now - 3600);
+        let old = at(&client, EPHEMERAL_GIFT_WRAP, "r", to_service.clone(), now - 3600);
         assert!(verdict(&s, &old, &[]).unwrap_err().contains("too old"));
         assert_eq!(
-            verdict(&s, &at(&service, GIFT_WRAP, "r", to_client, now - 3600), &[]),
+            verdict(&s, &at(&service, EPHEMERAL_GIFT_WRAP, "r", to_client, now - 3600), &[]),
             Ok(Writer::Trusted)
         );
 
@@ -525,12 +554,22 @@ pub(crate) mod tests {
         let old = at(&server, GIFT_WRAP, "r", to_client.clone(), unix_now() - 3600);
         assert!(verdict(&s, &old, &[]).unwrap_err().contains("too old"));
 
-        // Whitelisted keys keep what they had.
+        let wrap = signed(&client, GIFT_WRAP, "r", vec![Tag::public_key(server.public_key())]);
+        let other = s.judge(&wrap, &[], true, Origin::V4(1), unix_now(), Instant::now());
+        assert!(
+            matches!(other, Verdict::Accept(Writer::Open)),
+            "persistent wraps between other keys, AUTH as one or not"
+        );
+
+        // Whitelisted keys keep what they had, and still take no persistent wraps.
         let to_service = vec![Tag::public_key(service.public_key())];
         assert_eq!(
-            verdict(&s, &signed(&client, GIFT_WRAP, "r", to_service), &[]),
+            verdict(&s, &signed(&client, EPHEMERAL_GIFT_WRAP, "r", to_service.clone()), &[]),
             Ok(Writer::Public)
         );
+        assert!(verdict(&s, &signed(&client, GIFT_WRAP, "r", to_service), &[])
+            .unwrap_err()
+            .starts_with("blocked: this relay does not carry persistent gift wraps"));
         assert_eq!(
             verdict(&s, &signed(&service, CTXVM, "r", to_client.clone()), &[]),
             Ok(Writer::Trusted)
@@ -569,12 +608,12 @@ pub(crate) mod tests {
         let client = Keys::generate();
         let to_service = vec![Tag::public_key(service.public_key())];
         let s = shared(&service, &[("DEADHOP_RELAY_PUBLIC_MAX_EVENT_BYTES", "1024")]);
-        let big = signed(&client, GIFT_WRAP, &"x".repeat(2000), to_service.clone());
+        let big = signed(&client, EPHEMERAL_GIFT_WRAP, &"x".repeat(2000), to_service.clone());
         assert!(verdict(&s, &big, &[]).unwrap_err().contains("limited to 1024 bytes"));
         // The service may still send big events itself.
         let reply = signed(
             &service,
-            GIFT_WRAP,
+            EPHEMERAL_GIFT_WRAP,
             &"x".repeat(2000),
             vec![Tag::public_key(client.public_key())],
         );
@@ -585,7 +624,7 @@ pub(crate) mod tests {
         let to = |k: &Keys| vec![Filter::parse(&serde_json::json!({"#p": [k.public_key().to_hex()]})).unwrap()];
         s.hub
             .subscribe(crate::hub::Sub::new(svc.clone(), "s".into(), to(&service)));
-        let req = signed(&client, GIFT_WRAP, "r", to_service);
+        let req = signed(&client, EPHEMERAL_GIFT_WRAP, "r", to_service);
         assert_eq!(verdict(&s, &req, &[]), Ok(Writer::Public));
         assert!(svc.push("y".repeat(600)));
         assert!(verdict(&s, &req, &[])
@@ -602,7 +641,7 @@ pub(crate) mod tests {
         let client = Keys::generate();
         let to_service = vec![Tag::public_key(service.public_key())];
         let s = shared(&service, &[("DEADHOP_RELAY_PUBLIC_EVENTS_PER_MIN", "2")]);
-        let e = signed(&client, GIFT_WRAP, "r", to_service.clone());
+        let e = signed(&client, EPHEMERAL_GIFT_WRAP, "r", to_service.clone());
         assert!(verdict(&s, &e, &[]).is_ok() && verdict(&s, &e, &[]).is_ok());
         assert!(verdict(&s, &e, &[]).unwrap_err().starts_with("rate-limited:"));
         let pow = shared(&service, &[("DEADHOP_RELAY_MIN_POW", "8")]);
@@ -613,7 +652,7 @@ pub(crate) mod tests {
             "pow: this relay needs 8 bits of work"
         );
         let mined = from_sdk(
-            &EventBuilder::new(Kind::Custom(GIFT_WRAP), "r")
+            &EventBuilder::new(Kind::Custom(EPHEMERAL_GIFT_WRAP), "r")
                 .tags(to_service)
                 .pow(8)
                 .sign_with_keys(&client)
@@ -628,13 +667,23 @@ pub(crate) mod tests {
         let client = Keys::generate();
         let s = shared(&service, &[]);
         let (conn, _rx) = Conn::new(1, 1 << 20, 1 << 30);
-        let req = signed(&client, GIFT_WRAP, "r", vec![Tag::public_key(service.public_key())]);
+        let req = signed(
+            &client,
+            EPHEMERAL_GIFT_WRAP,
+            "r",
+            vec![Tag::public_key(service.public_key())],
+        );
         assert_eq!(s.publish(req.clone(), &conn, Origin::V4(1)), (true, String::new()));
         assert_eq!(
             s.publish(req.clone(), &conn, Origin::V4(1)),
             (true, "duplicate: already have this event".into())
         );
-        let mut bad = signed(&client, GIFT_WRAP, "r2", vec![Tag::public_key(service.public_key())]);
+        let mut bad = signed(
+            &client,
+            EPHEMERAL_GIFT_WRAP,
+            "r2",
+            vec![Tag::public_key(service.public_key())],
+        );
         bad.sig[5] ^= 1;
         assert_eq!(
             s.publish(bad, &conn, Origin::V4(1)),
@@ -672,28 +721,37 @@ pub(crate) mod tests {
         assert!(s.publish(wrap, &svc, Origin::V4(1)).0);
         assert_eq!(s.stats.key(&k).unwrap().outbound.load(Relaxed), 2);
         assert_eq!(s.stats.refused(Reason::Duplicate), 1);
-        // The request is readable only by the service; the reply by anyone with the filter.
+        // The request is readable only by the service; the replies only by the client.
         let to = |k: &Keys| vec![Filter::parse(&serde_json::json!({"#p": [k.public_key().to_hex()]})).unwrap()];
-        assert!(s.query(&to(&service), &[]).is_empty());
-        assert_eq!(s.query(&to(&service), &[k]).len(), 1);
-        assert_eq!(s.query(&to(&client), &[]).len(), 2);
+        let c = client.public_key().to_bytes();
+        assert!(s.query(&to(&service), &[], &[]).is_empty());
+        assert!(s.query(&to(&service), &[], &[c]).is_empty());
+        assert_eq!(s.query(&to(&service), &[k], &[k]).len(), 1);
+        assert!(s.query(&to(&client), &[], &[]).is_empty());
+        assert!(s.query(&to(&client), &[k], &[k]).is_empty());
+        assert_eq!(s.query(&to(&client), &[], &[c]).len(), 2);
         // A connection authenticated as the recipient gets everything held for it.
         let few = shared(&service, &[("DEADHOP_RELAY_MAX_LIMIT", "1")]);
         for i in 0..3 {
             let r = signed(
                 &client,
-                GIFT_WRAP,
+                EPHEMERAL_GIFT_WRAP,
                 &format!("held {i}"),
                 vec![Tag::public_key(service.public_key())],
             );
             assert!(few.publish(r, &conn, Origin::V4(1)).0);
         }
-        assert_eq!(few.query(&to(&service), &[k]).len(), 3);
-        let reply = signed(&service, GIFT_WRAP, "a", vec![Tag::public_key(client.public_key())]);
-        assert!(few.publish(reply, &conn, Origin::V4(1)).0);
-        let reply = signed(&service, GIFT_WRAP, "b", vec![Tag::public_key(client.public_key())]);
-        assert!(few.publish(reply, &conn, Origin::V4(1)).0);
-        assert_eq!(few.query(&to(&client), &[]).len(), 1, "others get MAX_LIMIT");
+        assert_eq!(few.query(&to(&service), &[k], &[k]).len(), 3);
+        let to_client = || vec![Tag::public_key(client.public_key())];
+        assert!(
+            few.publish(signed(&service, CTXVM, "a", to_client()), &conn, Origin::V4(1))
+                .0
+        );
+        assert!(
+            few.publish(signed(&service, CTXVM, "b", to_client()), &conn, Origin::V4(1))
+                .0
+        );
+        assert_eq!(few.query(&to(&client), &[], &[c]).len(), 1, "others get MAX_LIMIT");
         // With the store off, ephemeral messages are not held.
         let off = shared(&service, &[("DEADHOP_RELAY_HOLD_SECS", "0")]);
         let reply = signed(
@@ -703,7 +761,7 @@ pub(crate) mod tests {
             vec![Tag::public_key(client.public_key())],
         );
         assert!(off.publish(reply, &conn, Origin::V4(1)).0);
-        assert!(off.query(&to(&client), &[]).is_empty());
+        assert!(off.query(&to(&client), &[], &[c]).is_empty());
         s.purge();
     }
 

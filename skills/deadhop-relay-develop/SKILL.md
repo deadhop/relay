@@ -64,8 +64,12 @@ Do not edit the copies in place.
 
 ## Cross-repository notes
 
-- The relay must keep accepting what deadhop sends: ContextVM messages and gift wraps (kinds
-  25910, 1059 and 21059), NIP-42 AUTH from the service, and the dashboard's relay health check.
+- The relay must keep accepting what deadhop sends: ContextVM messages and ephemeral gift wraps
+  (kinds 25910 and 21059), NIP-42 AUTH from the service and from clients, and the dashboard's
+  relay health check (a kind 25910 subscription to a random key, without AUTH, which must not be
+  held). Every message, request or reply, goes only to a connection that proved one of its `p`
+  keys; persistent gift wraps (kind 1059) to or from whitelisted keys are refused. Keep both
+  rules when you change `Writer::may_read` (`src/store.rs`) or the write policy.
   The deadhop service lives in https://github.com/deadhop/server. To test against it end to
   end, get the components side by side from a https://github.com/deadhop/stack checkout
   (`just clone`, `just up` for the regtest stack, `just server`), run your build of

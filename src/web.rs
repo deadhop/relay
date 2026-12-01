@@ -88,6 +88,12 @@ pub fn uptime(secs: u64) -> String {
 /// NIP-11 relay information.
 pub fn info(sh: &Shared) -> Value {
     let lim = &sh.cfg.limits;
+    // Persistent gift wraps are taken only in public mode, between keys
+    // that are not whitelisted.
+    let mut retention = vec![json!({"kinds": [25910, 21059], "time": lim.hold_secs})];
+    if sh.cfg.public {
+        retention.insert(0, json!({"kinds": [1059], "time": lim.store_ttl_secs}));
+    }
     json!({
         "name": sh.cfg.name,
         "description": sh.cfg.description,
@@ -105,10 +111,7 @@ pub fn info(sh: &Shared) -> Value {
             "payment_required": false,
             "restricted_writes": true,
         },
-        "retention": [
-            {"kinds": [1059], "time": lim.store_ttl_secs},
-            {"kinds": [25910, 21059], "time": lim.hold_secs},
-        ],
+        "retention": retention,
     })
 }
 
@@ -427,15 +430,22 @@ pub fn status_page(sh: &Shared) -> String {
     let body = format!(
         "<h1>{name}</h1><p class=\"lead\">{desc}</p>{urls}{tiles}{history}\
 <h2>What this relay carries</h2><div class=\"card\"><p>{carries}</p>\
-<p class=\"muted\">Nothing is written to disk. Gift wraps are kept in memory for {ttl}; other messages nobody was \
-listening for are held for {hold} seconds. Relay information (NIP-11): request this page with \
+<p class=\"muted\">Nothing is written to disk. {kept}Messages nobody was listening for are held in memory for \
+{hold} seconds. Relay information (NIP-11): request this page with \
 <code>Accept: application/nostr+json</code>.</p></div>",
         name = esc(&sh.cfg.name),
         desc = esc(&sh.cfg.description),
         tiles = tiles(&v),
         history = history(sh),
         carries = carries(sh),
-        ttl = uptime(sh.cfg.limits.store_ttl_secs),
+        kept = if sh.cfg.public {
+            format!(
+                "Persistent gift wraps (kind 1059) are kept in memory for {}. ",
+                uptime(sh.cfg.limits.store_ttl_secs)
+            )
+        } else {
+            String::new()
+        },
         hold = sh.cfg.limits.hold_secs,
     );
     layout(sh, &sh.cfg.name, "relay", &body)
@@ -601,18 +611,25 @@ pub fn network_page(sh: &Shared, net: Network) -> Option<String> {
 
 /// What the status page says the relay carries, by mode.
 fn carries(sh: &Shared) -> String {
-    let cvm = "<a href=\"https://contextvm.org\">ContextVM</a> messages (kinds 25910, 1059 and 21059)";
+    let ctxvm = "<a href=\"https://contextvm.org\">ContextVM</a> messages";
     let n = sh.cfg.whitelist.len();
     let keys = format!("the {n} key{} its operator whitelisted", if n == 1 { "" } else { "s" });
+    let reads = "A message, request or reply, reaches only a connection that proved (NIP-42 AUTH) the key it \
+                 is addressed to.";
     match (sh.cfg.public, n) {
         (false, _) => format!(
-            "Only {cvm} to and from {keys}, and those keys' announcements. Anyone may send a request to a \
-             whitelisted key; only a whitelisted key may answer. Everything else is refused."
+            "Only {ctxvm} (kinds 25910 and 21059) to and from {keys}, and those keys' announcements. Anyone may \
+             send a request to a whitelisted key; only a whitelisted key may answer. {reads} Everything else is \
+             refused."
         ),
-        (true, 0) => format!("Only {cvm} and ContextVM announcements, for any key. Everything else is refused."),
+        (true, 0) => format!(
+            "Only {ctxvm} (kinds 25910, 1059 and 21059) and ContextVM announcements, for any key. {reads} \
+             Announcements are readable by anyone. Everything else is refused."
+        ),
         (true, _) => format!(
-            "Only {cvm} and ContextVM announcements, for any key. Requests to {keys} are kept for those keys \
-             alone to read; everything else here is readable by anyone. Everything else is refused."
+            "Only {ctxvm} (kinds 25910, 1059 and 21059) and ContextVM announcements, for any key; messages to \
+             and from {keys} never use kind 1059. {reads} Announcements are readable by anyone. Everything else \
+             is refused."
         ),
     }
 }
@@ -958,7 +975,11 @@ mod tests {
         let service = Keys::generate();
         let mixed = shared(&service, &[("DEADHOP_RELAY_PUBLIC", "on")]);
         let html = body(&route(&mixed, &get("/", None), false));
-        assert!(html.contains("for any key") && html.contains("1 key its operator whitelisted are kept"));
+        assert!(html.contains("for any key") && html.contains("1 key its operator whitelisted never use kind 1059"));
+        assert!(html.contains("only a connection that proved") && html.contains("are kept in memory for"));
+        assert_eq!(info(&mixed)["retention"][0]["kinds"], json!([1059]));
+        assert_eq!(info(&shared(&service, &[]))["retention"].as_array().unwrap().len(), 1);
+        assert!(!body(&route(&shared(&service, &[]), &get("/", None), false)).contains("kind 1059"));
         let open = crate::state::Shared::new(crate::config::tests::config(&[("DEADHOP_RELAY_PUBLIC", "on")]).unwrap());
         let html = body(&route(&open, &get("/", None), false));
         assert!(html.contains("for any key") && !html.contains("whitelisted"), "{html}");

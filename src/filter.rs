@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::event::{hex_bytes, Event, Key};
+use crate::event::{hex_bytes, Event, Key, EPHEMERAL_GIFT_WRAP, GIFT_WRAP};
 
 /// Most values one filter field may list.
 pub const MAX_VALUES: usize = 64;
@@ -91,6 +91,13 @@ impl Filter {
             .collect()
     }
 
+    /// Whether the filter could match a gift wrap (kind 1059 or 21059).
+    pub fn may_match_gift_wraps(&self) -> bool {
+        self.kinds
+            .as_ref()
+            .is_none_or(|k| k.contains(&GIFT_WRAP) || k.contains(&EPHEMERAL_GIFT_WRAP))
+    }
+
     /// Whether the filter is narrowed to named keys (`#p` or `authors`), as
     /// this relay requires of every subscription.
     pub fn is_scoped(&self) -> bool {
@@ -146,6 +153,20 @@ mod tests {
         }
         assert!(!Filter::parse(&json!({"authors": []})).unwrap().is_scoped());
         assert!(!Filter::parse(&json!({"#p": ["not hex"]})).unwrap().is_scoped());
+    }
+
+    #[test]
+    fn knows_which_filters_could_match_a_gift_wrap() {
+        for (f, want) in [
+            (json!({"#p": ["00"]}), true),
+            (json!({"kinds": [1059]}), true),
+            (json!({"kinds": [25910, 21059]}), true),
+            (json!({"kinds": [25910]}), false),
+            (json!({"kinds": [11316, 0]}), false),
+            (json!({"kinds": []}), false),
+        ] {
+            assert_eq!(Filter::parse(&f).unwrap().may_match_gift_wraps(), want, "{f}");
+        }
     }
 
     #[test]
