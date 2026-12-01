@@ -163,6 +163,18 @@ impl Store {
         }
     }
 
+    /// Forget the ephemeral events among `events`: a new subscription was
+    /// just sent them, and nobody may get them a second time.
+    pub fn forget_ephemeral(&mut self, events: &[Arc<Event>]) {
+        let ids: HashSet<Key> = events.iter().filter(|e| e.is_ephemeral()).map(|e| e.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        for ring in [&mut self.trusted, &mut self.public, &mut self.open] {
+            ring.retain(|s| !ids.contains(&s.event.id));
+        }
+    }
+
     /// Drop what has expired.
     pub fn purge(&mut self, now: u64) {
         self.trusted.retain(|s| s.expires > now);

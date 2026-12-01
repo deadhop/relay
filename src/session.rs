@@ -283,6 +283,10 @@ impl Session {
         let frames = Sub::new(self.conn.clone(), id.clone(), vec![]);
         self.sh.hub.subscribe(sub);
         let stored = self.sh.query(&filters, &self.conn.authed(), &self.conn.readers());
+        // Ephemeral events are held only until someone may read them, as in
+        // the fan-out: sent here, they must not reach a later subscription (a
+        // new session of the same client would take old replies for its own).
+        lock(&self.sh.store).forget_ephemeral(&stored);
         let frames: Vec<String> = stored.iter().map(|e| frames.frame(e)).collect();
         self.sh.stats.subscriptions.fetch_add(1, Relaxed);
         for f in frames {

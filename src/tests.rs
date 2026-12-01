@@ -465,6 +465,13 @@ async fn replies_reach_only_the_connection_authenticated_as_their_recipient() {
         (Some("c"), Some("early"))
     );
     assert_eq!(next(&mut cli).await, json!(["EOSE", "c"]));
+    // Sent once: a new session of the same client does not get it again
+    // (it would take another session's reply for its own).
+    let (mut again, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut again, &r, &client, &challenge).await[2], true);
+    send(&mut again, json!(["REQ", "a", {"#p": [to_client]}])).await;
+    assert_eq!(next(&mut again).await, json!(["EOSE", "a"]));
+    drop(again);
     // Live replies go straight to it.
     let live = reply("live");
     send(&mut svc, json!(["EVENT", ev(&live)])).await;
