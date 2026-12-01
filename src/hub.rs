@@ -19,6 +19,10 @@ use crate::event::{Event, Key};
 use crate::filter::Filter;
 use crate::store::Writer;
 
+/// The most keys one connection may prove for reading. A client proves one;
+/// the cap only keeps a connection from growing the list without end.
+const MAX_READERS: usize = 16;
+
 /// What a connection's writer sends next.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Out {
@@ -34,6 +38,8 @@ pub struct Conn {
     budget: usize,
     trusted_budget: usize,
     authed: RwLock<Vec<Key>>,
+    /// Every key the connection proved, whitelisted or not: what it may read.
+    readers: RwLock<Vec<Key>>,
     dead: AtomicBool,
     gone: AtomicBool,
     other: AtomicBool,
@@ -51,6 +57,7 @@ impl Conn {
             budget,
             trusted_budget,
             authed: RwLock::new(vec![]),
+            readers: RwLock::new(vec![]),
             dead: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             other: AtomicBool::new(false),
@@ -75,6 +82,23 @@ impl Conn {
             false
         } else {
             a.push(k);
+            true
+        }
+    }
+
+    /// The keys this connection proved with AUTH, whitelisted or not.
+    pub fn readers(&self) -> Vec<Key> {
+        self.readers.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Record a key the connection proved, so it may read messages to that
+    /// key; false if it was already there or the connection holds too many.
+    pub fn add_reader(&self, k: Key) -> bool {
+        let mut r = self.readers.write().unwrap_or_else(PoisonError::into_inner);
+        if r.contains(&k) || r.len() >= MAX_READERS {
+            false
+        } else {
+            r.push(k);
             true
         }
     }
@@ -277,7 +301,7 @@ impl Hub {
         let mut out = Fanout::default();
         for key in cands {
             let sub = &inner.subs[key];
-            if !writer.may_read(&recipients, &sub.conn.authed()) || !sub.filters.iter().any(|f| f.matches(e)) {
+            if !writer.may_read(e, &recipients, &sub.conn.readers()) || !sub.filters.iter().any(|f| f.matches(e)) {
                 continue;
             }
             if sub.conn.push(sub.frame(e)) {
@@ -294,7 +318,7 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::event::tests::signed;
-    use crate::event::{CTXVM, GIFT_WRAP};
+    use crate::event::{CTXVM, EPHEMERAL_GIFT_WRAP};
     use nostr_sdk::prelude::{Keys, Tag};
     use serde_json::json;
 
@@ -317,9 +341,21 @@ mod tests {
 
         // A request from an unauthenticated client reaches only the service,
         // and only once the service has authenticated.
-        let req = signed(&client, GIFT_WRAP, "req", vec![Tag::public_key(service.public_key())]);
+        let req = signed(
+            &client,
+            EPHEMERAL_GIFT_WRAP,
+            "req",
+            vec![Tag::public_key(service.public_key())],
+        );
         assert_eq!(hub.fanout(&req, Writer::Public), Fanout::default());
+        assert!(spy.add_reader(client.public_key().to_bytes()));
+        assert_eq!(
+            hub.fanout(&req, Writer::Public),
+            Fanout::default(),
+            "a key it is not addressed to"
+        );
         assert!(svc.add_authed(service.public_key().to_bytes()));
+        assert!(svc.add_reader(service.public_key().to_bytes()));
         assert!(!svc.add_authed(service.public_key().to_bytes()));
         assert!(svc.is_trusted() && !spy.is_trusted());
         assert_eq!(
@@ -335,8 +371,11 @@ mod tests {
         );
         assert!(spy_rx.try_recv().is_err());
 
-        // A reply from the service reaches the client.
+        // A reply from the service reaches only a connection that proved
+        // the client's key: the spy, which did, has no filter for it.
         let reply = signed(&service, CTXVM, "reply", vec![Tag::public_key(client.public_key())]);
+        assert_eq!(hub.fanout(&reply, Writer::Trusted).delivered, 0);
+        assert!(cli.add_reader(client.public_key().to_bytes()));
         assert_eq!(hub.fanout(&reply, Writer::Trusted).delivered, 1);
         assert_eq!(
             cli_rx.try_recv().unwrap(),
@@ -368,7 +407,7 @@ mod tests {
         let by_author = vec![Filter::parse(&json!({"authors": [client.public_key().to_hex()]})).unwrap()];
         hub.subscribe(Sub::new(slow.clone(), "a".into(), by_author.clone()));
         hub.subscribe(Sub::new(fast.clone(), "b".into(), by_author));
-        let e = signed(&client, CTXVM, "x", vec![]);
+        let e = signed(&client, 11316, "x", vec![]);
         assert_eq!(
             hub.fanout(&e, Writer::Trusted),
             Fanout {
@@ -412,5 +451,19 @@ mod tests {
         drop(rx);
         assert!(!c.push("x".into()));
         assert!(c.authed().is_empty());
+    }
+
+    #[test]
+    fn a_connection_proves_a_few_readers_once_each() {
+        let (c, _rx) = Conn::new(1, 100, 100);
+        assert!(c.readers().is_empty());
+        assert!(c.add_reader([0; 32]));
+        assert!(!c.add_reader([0; 32]), "already there");
+        for i in 1..MAX_READERS {
+            assert!(c.add_reader([u8::try_from(i).unwrap(); 32]));
+        }
+        assert!(!c.add_reader([0xff; 32]), "full");
+        assert_eq!(c.readers().len(), MAX_READERS);
+        assert!(c.authed().is_empty(), "reading earns no trust");
     }
 }

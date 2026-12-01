@@ -104,9 +104,8 @@ fn start_relay(bin: &str, service: &Keys, port: u16, stats: u16) -> Child {
     child
 }
 
-/// The service: AUTH, subscribe to its requests, answer each one.
-async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
-    let mut ws = connect(port, "10.255.0.1").await.expect("service connects");
+/// Answer the relay's NIP-42 challenge as `keys`; the AUTH event sent.
+async fn authenticate(ws: &mut Ws, port: u16, keys: &Keys) -> Event {
     let challenge = loop {
         if let Some(Ok(Message::Text(t))) = ws.next().await {
             let v: Value = serde_json::from_str(&t).unwrap();
@@ -116,10 +115,17 @@ async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>
         }
     };
     let url = RelayUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap();
-    let auth = EventBuilder::auth(challenge, url).sign_with_keys(&keys).unwrap();
+    let auth = EventBuilder::auth(challenge, url).sign_with_keys(keys).unwrap();
     ws.send(text(json!(["AUTH", auth]))).await.unwrap();
+    auth
+}
+
+/// The service: AUTH, subscribe to its requests, answer each one.
+async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+    let mut ws = connect(port, "10.255.0.1").await.expect("service connects");
+    let auth = authenticate(&mut ws, port, &keys).await;
     ws.send(text(
-        json!(["REQ", "svc", {"#p": [keys.public_key().to_hex()], "kinds": [25910, 1059, 21059]}]),
+        json!(["REQ", "svc", {"#p": [keys.public_key().to_hex()], "kinds": [25910, 21059]}]),
     ))
     .await
     .unwrap();
@@ -167,7 +173,9 @@ async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>
     }
 }
 
-/// One client: subscribe to its answers, send `n` requests `every` apart.
+/// One client: AUTH as its own key (the relay sends a reply only to the
+/// connection authenticated as its recipient), subscribe to its answers,
+/// send `n` requests `every` apart.
 async fn client(port: u16, i: usize, service: PublicKey, n: usize, every: Duration, c: Arc<Counters>) {
     let keys = Keys::generate();
     // Signed before the clock starts: signing is the client's cost, not the relay's.
@@ -180,7 +188,8 @@ async fn client(port: u16, i: usize, service: PublicKey, n: usize, every: Durati
         })
         .collect();
     let ip = format!("10.0.{}.{}", i / 250, i % 250 + 1);
-    let Some(ws) = connect(port, &ip).await else { return };
+    let Some(mut ws) = connect(port, &ip).await else { return };
+    let auth = authenticate(&mut ws, port, &keys).await.id.to_hex();
     let (mut tx, mut rx) = ws.split();
     tx.send(text(json!(["REQ", "me", {"#p": [keys.public_key().to_hex()]}])))
         .await
@@ -195,6 +204,7 @@ async fn client(port: u16, i: usize, service: PublicKey, n: usize, every: Durati
                 let Message::Text(t) = m else { continue };
                 let v: Value = serde_json::from_str(&t).unwrap();
                 match v[0].as_str() {
+                    Some("OK") if v[1] == auth.as_str() => {}
                     Some("OK") if v[2] == true => drop(c.ok.fetch_add(1, Relaxed)),
                     Some("OK") => {
                         c.refused.fetch_add(1, Relaxed);

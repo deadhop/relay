@@ -185,11 +185,13 @@ async fn a_public_relay_carries_any_key_without_a_whitelist() {
         ("DEADHOP_RELAY_PUBLIC", "on"),
         ("DEADHOP_RELAY_LISTEN", "127.0.0.1:0"),
         ("DEADHOP_RELAY_STATS_LISTEN", "off"),
+        ("DEADHOP_RELAY_AUTH_GRACE_SECS", "1"),
     ])
     .unwrap();
     let r = server::start(cfg).await.unwrap();
 
-    // Neither side is whitelisted; both still authenticate when challenged.
+    // Neither side is whitelisted; both authenticate when challenged, which
+    // is what lets each read the messages to its own key.
     let server = Client::new(server_keys.clone());
     server.add_relay(url(&r)).await.unwrap();
     server.connect().await;
@@ -208,6 +210,7 @@ async fn a_public_relay_carries_any_key_without_a_whitelist() {
     let mut client_notes = client.notifications();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
+    // A persistent gift wrap is fine between keys that are not whitelisted.
     let request = wrap_to(&server_keys.public_key(), 1059, "request");
     assert!(!client.send_event(&request).await.unwrap().success.is_empty());
     assert_eq!(wait_for(&mut server_notes, request.id).await.content, "request");
@@ -220,7 +223,7 @@ async fn a_public_relay_carries_any_key_without_a_whitelist() {
         .sign_with_keys(&server_keys)
         .unwrap();
     assert!(!server.send_event(&announce).await.unwrap().success.is_empty());
-    let mut ws = raw(&r).await;
+    let (mut ws, challenge) = raw_challenge(&r).await;
     send(
         &mut ws,
         json!(["REQ", "a", {"authors": [server_keys.public_key().to_hex()]}]),
@@ -231,19 +234,21 @@ async fn a_public_relay_carries_any_key_without_a_whitelist() {
         (got[0].as_str(), got[2]["id"].as_str()),
         (Some("EVENT"), Some(announce.id.to_hex().as_str()))
     );
-    // So is the request stored for the server: open traffic is readable by anyone.
-    send(
-        &mut ws,
-        json!(["REQ", "b", {"#p": [server_keys.public_key().to_hex()]}]),
-    )
-    .await;
-    let got = loop {
-        let m = next(&mut ws).await;
-        if m[0] == "EVENT" && m[1] == "b" {
-            break m;
-        }
-    };
+    assert_eq!(next(&mut ws).await, json!(["EOSE", "a"]));
+    // The request stored for the server is not: without AUTH as the server,
+    // the subscription waits out the grace and is closed.
+    let p = json!(["REQ", "b", {"#p": [server_keys.public_key().to_hex()]}]);
+    send(&mut ws, p.clone()).await;
+    let closed = next(&mut ws).await;
+    assert_eq!((closed[0].as_str(), closed[1].as_str()), (Some("CLOSED"), Some("b")));
+    assert!(closed[2].as_str().unwrap().starts_with("auth-required:"));
+    // Held, then released by AUTH as the server: the stored request arrives.
+    send(&mut ws, p).await;
+    assert_eq!(auth(&mut ws, &r, &server_keys, &challenge).await[2], true);
+    let got = next(&mut ws).await;
+    assert_eq!((got[0].as_str(), got[1].as_str()), (Some("EVENT"), Some("b")));
     assert_eq!(got[2]["id"], json!(request.id.to_hex()));
+    assert_eq!(next(&mut ws).await, json!(["EOSE", "b"]));
 
     let s = &r.shared.stats;
     assert_eq!(s.events_open.load(Relaxed), 3);
@@ -259,7 +264,8 @@ async fn a_delivered_ephemeral_reply_is_not_sent_again_after_a_reconnect() {
     let client = Keys::generate();
     let r = start(&service, &[]).await;
     let sub = json!(["REQ", "mine", {"#p": [client.public_key().to_hex()], "since": 0}]);
-    let mut first = raw(&r).await;
+    let (mut first, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut first, &r, &client, &challenge).await[2], true);
     send(&mut first, sub.clone()).await;
     assert_eq!(next(&mut first).await[0], "EOSE");
     let delivered = EventBuilder::new(Kind::Custom(21059), "delivered")
@@ -279,7 +285,8 @@ async fn a_delivered_ephemeral_reply_is_not_sent_again_after_a_reconnect() {
         .unwrap();
     send(&mut svc, json!(["EVENT", ev(&missed)])).await;
     assert_eq!(next(&mut svc).await[2], json!(true));
-    let mut again = raw(&r).await;
+    let (mut again, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut again, &r, &client, &challenge).await[2], true);
     send(&mut again, sub).await;
     assert_eq!(next(&mut again).await[2]["content"], "missed");
     assert_eq!(
@@ -335,8 +342,18 @@ async fn requests_wait_for_the_service_and_are_held_while_it_is_away() {
     assert_eq!(held[2]["content"], "early");
     assert_eq!(next(&mut svc).await, json!(["EOSE", "s"]));
 
+    // A persistent gift wrap to the service is refused: nothing is kept for later.
+    let kept = wrap_to(&service.public_key(), 1059, "kept");
+    send(&mut client, json!(["EVENT", ev(&kept)])).await;
+    let refused = next(&mut client).await;
+    assert_eq!(refused[2], false);
+    assert_eq!(
+        refused[3],
+        "blocked: this relay does not carry persistent gift wraps (kind 1059) for its keys; send kind 21059"
+    );
+
     // Live requests now go straight through; a second AUTH changes nothing.
-    let live = wrap_to(&service.public_key(), 1059, "live");
+    let live = wrap_to(&service.public_key(), 21059, "live");
     send(&mut client, json!(["EVENT", ev(&live)])).await;
     next(&mut client).await;
     assert_eq!(next(&mut svc).await[2]["content"], "live");
@@ -409,6 +426,86 @@ async fn subscriptions_to_a_whitelisted_key_need_its_auth() {
 }
 
 #[tokio::test]
+async fn replies_reach_only_the_connection_authenticated_as_their_recipient() {
+    let service = Keys::generate();
+    let client = Keys::generate();
+    let r = start(&service, &[("DEADHOP_RELAY_AUTH_GRACE_SECS", "1")]).await;
+    let to_client = client.public_key().to_hex();
+    let mut svc = raw(&r).await;
+    let reply = |content: &str| {
+        EventBuilder::new(Kind::Custom(25910), content)
+            .tag(Tag::public_key(client.public_key()))
+            .sign_with_keys(&service)
+            .unwrap()
+    };
+
+    // Watchers of the client's key: one without AUTH, one authenticated as
+    // another key, and one with the health check's shape (kind 25910 only),
+    // which starts at once.
+    let mut spy = raw(&r).await;
+    send(&mut spy, json!(["REQ", "x", {"#p": [to_client]}])).await;
+    let (mut other, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut other, &r, &Keys::generate(), &challenge).await[2], true);
+    send(&mut other, json!(["REQ", "x", {"#p": [to_client], "kinds": [21059]}])).await;
+    let mut prober = raw(&r).await;
+    send(&mut prober, json!(["REQ", "p", {"#p": [to_client], "kinds": [25910]}])).await;
+    assert_eq!(next(&mut prober).await, json!(["EOSE", "p"]));
+
+    // The client subscribes, and the service replies before its AUTH arrives.
+    let (mut cli, challenge) = raw_challenge(&r).await;
+    send(&mut cli, json!(["REQ", "c", {"#p": [to_client]}])).await;
+    let early = reply("early");
+    send(&mut svc, json!(["EVENT", ev(&early)])).await;
+    assert_eq!(next(&mut svc).await[2], true);
+    // AUTH as the client starts the held subscription with the reply.
+    assert_eq!(auth(&mut cli, &r, &client, &challenge).await[2], true);
+    let got = next(&mut cli).await;
+    assert_eq!(
+        (got[1].as_str(), got[2]["content"].as_str()),
+        (Some("c"), Some("early"))
+    );
+    assert_eq!(next(&mut cli).await, json!(["EOSE", "c"]));
+    // Sent once: a new session of the same client does not get it again
+    // (it would take another session's reply for its own).
+    let (mut again, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut again, &r, &client, &challenge).await[2], true);
+    send(&mut again, json!(["REQ", "a", {"#p": [to_client]}])).await;
+    assert_eq!(next(&mut again).await, json!(["EOSE", "a"]));
+    drop(again);
+    // Live replies go straight to it.
+    let live = reply("live");
+    send(&mut svc, json!(["EVENT", ev(&live)])).await;
+    assert_eq!(next(&mut svc).await[2], true);
+    assert_eq!(next(&mut cli).await[2]["content"], "live");
+    // Proving its own key earns the client no right to write as the service.
+    let forged = wrap_to(&Keys::generate().public_key(), 21059, "forged");
+    send(&mut cli, json!(["EVENT", ev(&forged)])).await;
+    assert!(next(&mut cli).await[3].as_str().unwrap().starts_with("restricted:"));
+
+    // The watchers got no reply: the first two are closed after the grace.
+    for ws in [&mut spy, &mut other] {
+        assert_eq!(
+            next(ws).await,
+            json!([
+                "CLOSED",
+                "x",
+                "auth-required: reading messages to a key needs AUTH as that key"
+            ])
+        );
+    }
+    // The health check's listener gets the next probe, and nothing before it.
+    let probe = EventBuilder::new(Kind::Custom(25910), PROBE_CONTENT)
+        .tag(Tag::public_key(client.public_key()))
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    send(&mut svc, json!(["EVENT", ev(&probe)])).await;
+    assert_eq!(next(&mut svc).await[2], true);
+    let got = next(&mut prober).await;
+    assert_eq!(got[2]["id"], json!(probe.id.to_hex()));
+    r.stop().await;
+}
+
+#[tokio::test]
 async fn malformed_and_unwanted_messages_get_answers() {
     let service = Keys::generate();
     let r = start(&service, &[("DEADHOP_RELAY_MAX_FILTERS", "1")]).await;
@@ -442,9 +539,14 @@ async fn malformed_and_unwanted_messages_get_answers() {
     let note = EventBuilder::text_note("hi").sign_with_keys(&Keys::generate()).unwrap();
     send(&mut ws, json!(["EVENT", ev(&note)])).await;
     assert!(next(&mut ws).await[3].as_str().unwrap().starts_with("blocked:"));
-    // The health check is let through and read by its listener.
+    // The health check is let through and read by its listener, which need
+    // not authenticate: its subscription (kind 25910 only) is not held.
     let target = Keys::generate().public_key();
-    send(&mut ws, json!(["REQ", "probe", {"#p": [target.to_hex()]}])).await;
+    send(
+        &mut ws,
+        json!(["REQ", "probe", {"kinds": [25910], "#p": [target.to_hex()]}]),
+    )
+    .await;
     assert_eq!(next(&mut ws).await[0], "EOSE");
     let probe = EventBuilder::new(Kind::Custom(25910), PROBE_CONTENT)
         .tag(Tag::public_key(target))
@@ -468,7 +570,7 @@ async fn floods_are_cut_off() {
     let r = start(&service, &[("DEADHOP_RELAY_MESSAGES_PER_SEC", "1")]).await;
     let mut ws = raw(&r).await;
     let p = service.public_key().to_hex();
-    let e = wrap_to(&service.public_key(), 1059, "flood");
+    let e = wrap_to(&service.public_key(), 21059, "flood");
     let mut limited = 0;
     for i in 0..60 {
         if i % 2 == 0 {
@@ -499,7 +601,7 @@ async fn public_writers_have_a_budget_per_address() {
     let r = start(&service, &[("DEADHOP_RELAY_PUBLIC_EVENTS_PER_MIN", "1")]).await;
     let mut ws = raw(&r).await;
     for (i, want) in [(0, true), (1, false)] {
-        let e = wrap_to(&service.public_key(), 1059, &format!("r{i}"));
+        let e = wrap_to(&service.public_key(), 21059, &format!("r{i}"));
         send(&mut ws, json!(["EVENT", ev(&e)])).await;
         assert_eq!(next(&mut ws).await[2], want);
     }
@@ -521,7 +623,7 @@ async fn over_the_limits_only_whitelisted_keys_stay() {
     let _first = raw(&r).await;
     // The second connection from this address is on probation.
     let (mut second, challenge) = raw_challenge(&r).await;
-    let e = wrap_to(&service.public_key(), 1059, "x");
+    let e = wrap_to(&service.public_key(), 21059, "x");
     send(&mut second, json!(["EVENT", ev(&e)])).await;
     assert!(next(&mut second).await[3]
         .as_str()
@@ -529,7 +631,7 @@ async fn over_the_limits_only_whitelisted_keys_stay() {
         .starts_with("auth-required:"));
     send(
         &mut second,
-        json!(["REQ", "s", {"#p": [Keys::generate().public_key().to_hex()]}]),
+        json!(["REQ", "s", {"#p": [service.public_key().to_hex()]}]),
     )
     .await;
     // The subscription is held; authenticating as the service ends probation and starts it.
@@ -584,12 +686,15 @@ async fn a_reader_that_stops_reading_is_cut_off_alone() {
     let service = Keys::generate();
     let r = start(&service, &[("DEADHOP_RELAY_QUEUE_BYTES", "65536")]).await;
     let mut svc = raw(&r).await;
-    let mut slow = raw(&r).await;
+    // The reader is the client the replies are for.
+    let client_keys = Keys::generate();
+    let client = client_keys.public_key();
+    let (mut slow, challenge) = raw_challenge(&r).await;
+    assert_eq!(auth(&mut slow, &r, &client_keys, &challenge).await[2], true);
     let p = service.public_key().to_hex();
     send(&mut slow, json!(["REQ", "s", {"authors": [p]}])).await;
     assert_eq!(next(&mut slow).await[0], "EOSE");
     let big = "y".repeat(100 * 1024);
-    let client = Keys::generate().public_key();
     for i in 0..120 {
         let e = EventBuilder::new(Kind::Custom(25910), format!("{i}{big}"))
             .tag(Tag::public_key(client))

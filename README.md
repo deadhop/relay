@@ -21,13 +21,19 @@ Nostr relays, using [ContextVM](https://contextvm.org) (MCP over Nostr). `deadho
 relay you run for your own service. You give it your service's keys, and it accepts three
 things:
 
-- **requests to those keys**, from anyone: ContextVM messages and gift wraps (kinds 25910, 1059
-  and 21059);
+- **requests to those keys**, from anyone: ContextVM messages and ephemeral gift wraps (kinds
+  25910 and 21059);
 - **answers from those keys**, signed by them or sent on a connection that proved the key with
   NIP-42 AUTH;
 - **those keys' announcements**.
 
-Everything else is refused before any signature is checked.
+Everything else is refused before any signature is checked, including persistent gift wraps
+(kind 1059) to or from those keys, so nothing of theirs is kept to decrypt later.
+
+A message, request or answer, reaches only a connection that proved with NIP-42 AUTH the key it
+is addressed to. Any key may authenticate to read its own messages, so clients must answer the
+relay's AUTH challenge; a subscription that would read them waits for it
+(`DEADHOP_RELAY_AUTH_GRACE_SECS`, 5 seconds by default).
 
 ```mermaid
 sequenceDiagram
@@ -38,7 +44,7 @@ sequenceDiagram
     C->>R: a request to a whitelisted key
     R->>S: only to the connection authenticated as that key
     S->>R: the answer, signed by the key or sent on its AUTH connection
-    R->>C: the answer
+    R->>C: the answer, only to the connection authenticated as the customer's key
     X-xR: refused before the signature check
 ```
 
@@ -51,7 +57,7 @@ once ([networks](https://deadhop.run/docs/relay/networks.html)).
 | Dropped | **0** of 300,000 round trips, none refused, including under floods of up to 970,000 messages a second |
 | Throughput | 4,823 round trips a second with 1,000 clients on 2 CPUs and 1 GiB, p99 27.5 ms ([benchmark](https://deadhop.run/docs/relay/performance.html)) |
 | Size | one static binary of about 2 MB; about 2.7 MiB of memory idle; no disk |
-| Privacy | a request reaches only the connection authenticated as its recipient |
+| Privacy | requests and replies reach only the connection authenticated as their recipient |
 
 ## Quick start
 
@@ -80,7 +86,8 @@ privileges ([public mode](https://deadhop.run/docs/relay/security.html#public-mo
 Put TLS in front (Caddy, nginx or Traefik), set `DEADHOP_RELAY_TRUSTED_PROXIES` to the proxy's
 address and `DEADHOP_RELAY_PUBLIC_URLS` to the relay's `wss://…` URL. Then add that URL in
 deadhop under **Network › Relays**, and to `relays` in the dashboard's `config.json`. The
-service authenticates on its own when the relay challenges it. `deploy/` has a compose file, a
+service authenticates on its own when the relay challenges it; the dashboard and checkout
+clients must too, as their own key, to read their replies. `deploy/` has a compose file, a
 systemd unit, a Caddyfile and an example environment file.
 
 ## Status pages

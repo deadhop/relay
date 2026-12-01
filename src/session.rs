@@ -211,14 +211,16 @@ impl Session {
     }
 
     /// Whether a subscription must wait for AUTH: on probation every one
-    /// does; otherwise those that read a whitelisted key's requests.
+    /// does; otherwise those that read a whitelisted key's requests, or gift
+    /// wraps to any key the connection has not proved.
     fn needs_auth(&self, filters: &[Filter]) -> bool {
-        let authed = self.conn.authed();
+        let readers = self.conn.readers();
         self.adm.probation
-            || filters
-                .iter()
-                .flat_map(Filter::p_keys)
-                .any(|k| self.sh.cfg.whitelist.contains(&k) && !authed.contains(&k))
+            || filters.iter().any(|f| {
+                f.p_keys()
+                    .iter()
+                    .any(|k| !readers.contains(k) && (self.sh.cfg.whitelist.contains(k) || f.may_match_gift_wraps()))
+            })
     }
 
     fn req(&mut self, raw: &RawValue, rest: &[&RawValue], limited: bool) {
@@ -280,7 +282,11 @@ impl Session {
         let sub = Sub::new(self.conn.clone(), id.clone(), filters.clone());
         let frames = Sub::new(self.conn.clone(), id.clone(), vec![]);
         self.sh.hub.subscribe(sub);
-        let stored = self.sh.query(&filters, &self.conn.authed());
+        let stored = self.sh.query(&filters, &self.conn.authed(), &self.conn.readers());
+        // Ephemeral events are held only until someone may read them, as in
+        // the fan-out: sent here, they must not reach a later subscription (a
+        // new session of the same client would take old replies for its own).
+        lock(&self.sh.store).forget_ephemeral(&stored);
         let frames: Vec<String> = stored.iter().map(|e| frames.frame(e)).collect();
         self.sh.stats.subscriptions.fetch_add(1, Relaxed);
         for f in frames {
@@ -307,12 +313,16 @@ impl Session {
         let id = hex::encode(e.id);
         match self.sh.check_auth(&e, &self.challenge, &self.hosts, unix_now()) {
             Ok(k) if !self.sh.cfg.whitelist.contains(&k) => {
-                // Accepted, as NIP-42 expects, but it earns nothing here.
+                // It may now read messages to that key (its replies), and
+                // nothing more: it cannot write as a whitelisted key.
                 self.conn.set_other();
+                self.conn.add_reader(k);
                 self.sh.stats.auth_other.fetch_add(1, Relaxed);
                 self.ok(&id, true, "");
+                self.release_pending();
             }
             Ok(k) => {
+                self.conn.add_reader(k);
                 if self.conn.add_authed(k) {
                     self.sh.stats.auth_ok.fetch_add(1, Relaxed);
                     let counters = self.sh.stats.key(&k).expect("whitelisted keys have counters");
@@ -322,18 +332,23 @@ impl Session {
                 self.adm.end_probation();
                 self.probation_until = None;
                 self.ok(&id, true, "");
-                let (ready, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
-                    .into_iter()
-                    .partition(|p| !self.needs_auth(&p.filters));
-                self.pending = waiting;
-                for p in ready {
-                    self.activate(p.id, p.filters);
-                }
+                self.release_pending();
             }
             Err(m) => {
                 self.sh.stats.auth_failed.fetch_add(1, Relaxed);
                 self.ok(&id, false, &m);
             }
+        }
+    }
+
+    /// Start the held subscriptions that AUTH has made readable.
+    fn release_pending(&mut self) {
+        let (ready, waiting): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| !self.needs_auth(&p.filters));
+        self.pending = waiting;
+        for p in ready {
+            self.activate(p.id, p.filters);
         }
     }
 
@@ -354,10 +369,7 @@ impl Session {
         self.pending = waiting;
         for p in late {
             self.refuse(Reason::AuthRequired);
-            self.closed(
-                &p.id,
-                "auth-required: reading a whitelisted key's messages needs AUTH as that key",
-            );
+            self.closed(&p.id, "auth-required: reading messages to a key needs AUTH as that key");
         }
         if self.probation_until.is_some_and(|t| t <= now) {
             self.sh.stats.probation_closed.fetch_add(1, Relaxed);
