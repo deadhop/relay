@@ -92,7 +92,7 @@ systemd unit, a Caddyfile and an example environment file.
 
 ## Status pages
 
-The public page (left) lists the relay's address on each network, with uptime, connections,
+The public page (left) lists the address to connect to on each network, with uptime, connections,
 events relayed, dropped and refused, and the last hour. The operator page (right) adds the same
 numbers per network. It has no sign-in, so it listens on its own port, which you keep on
 loopback. Both screenshots are from a regtest run.
@@ -144,8 +144,9 @@ Requirements: Rust 1.99, [`just`](https://github.com/casey/just) and
 [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov).
 
 ```sh
-just check   # fmt, clippy -D warnings, tests with 100% line and function coverage, release build
-just bench   # load and flood benchmark, about 4 minutes in a 2-CPU, 1 GiB container; results in bench/results/<date>/
+just check           # fmt, clippy -D warnings, tests with 100% line and function coverage, release build
+just version-check   # a change to what the relay ships needs a higher version (RELEASING.md)
+just bench           # load and flood benchmark, about 4 minutes in a 2-CPU, 1 GiB container; results in bench/results/<date>/
 ```
 
 Run the benchmark only in the container `just bench` starts, never on a desktop: the floods can
@@ -158,6 +159,7 @@ exhaust a desktop's network buffers.
 │   └── relay.css             status page styles
 ├── bench/                    load and flood benchmark (its own crate) and results
 ├── deploy/                   compose file, systemd unit, Caddyfile, example env
+├── scripts/version-check.sh  CI: shipped files changed means the version went up
 ├── src/
 │   ├── bin/deadhop-relay.rs  the binary: one call into the library
 │   ├── networks/             Tor, I2P and FIPS adapters, per-network counters
@@ -178,6 +180,7 @@ exhaust a desktop's network buffers.
 ├── tests/binary.rs           the binary: exit codes, signals
 ├── Cargo.toml
 ├── Dockerfile
+├── RELEASING.md              versions, tags and what to deploy
 └── justfile
 ```
 

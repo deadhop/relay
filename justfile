@@ -5,6 +5,10 @@ check:
     cargo llvm-cov --all-targets --fail-under-lines 100 --fail-under-functions 100
     cargo build --release --locked
 
+# Fails if what the relay ships changed since BASE without a higher version (RELEASING.md)
+version-check base="origin/main":
+    scripts/version-check.sh {{base}}
+
 # Load and flood benchmark (about 4 minutes) in a Linux container limited to
 # 2 CPUs and 1 GiB, never on the host: the floods can exhaust a desktop's network buffers.
 # Results in bench/results/<date>/.

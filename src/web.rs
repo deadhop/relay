@@ -376,10 +376,20 @@ fn layout_nav(sh: &Shared, title: &str, tag: &str, nav: &str, body: &str) -> Str
 <meta http-equiv=\"refresh\" content=\"15\"><meta name=\"referrer\" content=\"no-referrer\"><title>{t} · deadhop relay</title>\
 <link rel=\"icon\" href=\"/assets/favicon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/assets/relay.css\"></head>\
 <body><header class=\"top\"><span class=\"mark\">{MARK}</span><span class=\"word\">deadhop</span><span class=\"tag\">{tag}</span>{nav}</header>\
-<main>{body}<footer>deadhop relay {VERSION} · {name} · this page refreshes every 15 seconds</footer></main></body></html>",
+<main>{body}<footer>deadhop relay {VERSION} · {at} · this page refreshes every 15 seconds</footer></main></body></html>",
         t = esc(title),
-        name = esc(&sh.cfg.name),
+        at = esc(&footer_at(sh)),
     )
+}
+
+/// Where the relay is, for the footer: its public addresses, since this page is
+/// often served from a different address than the relay; else its name.
+fn footer_at(sh: &Shared) -> String {
+    if sh.cfg.public_urls.is_empty() {
+        sh.cfg.name.clone()
+    } else {
+        sh.cfg.public_urls.join(" ")
+    }
 }
 
 fn tile(label: &str, value: &str, class: &str) -> String {
@@ -425,7 +435,7 @@ pub fn status_page(sh: &Shared) -> String {
     } else if urls.is_empty() {
         String::new()
     } else {
-        format!("<div class=\"urls\">{urls}</div>")
+        format!("<div class=\"urls\"><span class=\"lbl\">Connect to</span>{urls}</div>")
     };
     let body = format!(
         "<h1>{name}</h1><p class=\"lead\">{desc}</p>{urls}{tiles}{history}\
@@ -469,7 +479,7 @@ fn addresses(sh: &Shared) -> String {
             n.label()
         );
     }
-    format!("<table class=\"addrs\"><tbody>{rows}</tbody></table>")
+    format!("<p class=\"lbl\">Connect to</p><table class=\"addrs\"><tbody>{rows}</tbody></table>")
 }
 
 /// The overview's cards: one per network, each a link to the network's page.
@@ -886,7 +896,10 @@ mod tests {
         };
         assert_eq!(route(&sh, &post, false).status, 405);
         let two = shared(&service, &[]);
-        assert!(body(&route(&two, &get("/", None), false)).contains("1 key its"));
+        let page = body(&route(&two, &get("/", None), false));
+        assert!(page.contains("1 key its"));
+        // Without public addresses the footer names the relay instead.
+        assert!(page.contains(&format!(" · {} · this page refreshes", two.cfg.name)));
     }
 
     #[test]
@@ -897,7 +910,11 @@ mod tests {
         );
         assert!(!sh.has_overlays());
         let status = body(&route(&sh, &get("/", None), false));
-        assert!(status.contains("<div class=\"urls\"><code>wss://relay.example</code></div>"));
+        assert!(status.contains(
+            "<div class=\"urls\"><span class=\"lbl\">Connect to</span><code>wss://relay.example</code></div>"
+        ));
+        assert!(status.contains("<footer>deadhop relay "));
+        assert!(status.contains(" · wss://relay.example · this page refreshes"));
         assert!(!status.contains("addrs") && !status.contains("<nav>"));
         let op = body(&route(&sh, &get("/", None), true));
         assert!(!op.contains("<nav>") && !op.contains("Networks") && !op.contains("netcard"));
