@@ -23,3 +23,13 @@ jobs:
           tool: cargo-llvm-cov,just
       - uses: Swatinem/rust-cache@v2
       - run: just check
+
+  # Every change to what the relay ships raises its version, so the version on the
+  # status page and in NIP-11 always names one build.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: scripts/version-check.sh "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}"

@@ -1,0 +1,26 @@
+# A vX.Y.Z tag on main marks a release: the tag must equal the version in
+# Cargo.toml, and the commit must be on main. Makes a GitHub Release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The tag matches Cargo.toml and is on main
+        run: |
+          v="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $v" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "$GITHUB_REF_NAME is not on main" >&2; exit 1; }
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "deadhop relay ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
