@@ -94,7 +94,7 @@ pub fn info(sh: &Shared) -> Value {
     if sh.cfg.public {
         retention.insert(0, json!({"kinds": [1059], "time": lim.store_ttl_secs}));
     }
-    json!({
+    let mut v = json!({
         "name": sh.cfg.name,
         "description": sh.cfg.description,
         "software": "https://github.com/deadhop/relay",
@@ -112,7 +112,12 @@ pub fn info(sh: &Shared) -> Value {
             "restricted_writes": true,
         },
         "retention": retention,
-    })
+    });
+    // NIP-11 `attributes` (nostr-protocol/nips#2257): left out when there are none.
+    if !sh.cfg.attributes.is_empty() {
+        v["attributes"] = json!(sh.cfg.attributes);
+    }
+    v
 }
 
 /// The numbers both status pages show, as JSON. `operator` adds the
@@ -848,6 +853,12 @@ mod tests {
         let info = route(&sh, &get("/", Some("application/nostr+json")), false);
         let v: Value = serde_json::from_str(&body(&info)).unwrap();
         assert_eq!(v["supported_nips"], json!(NIPS));
+        assert_eq!(v["attributes"], json!(["Deadhop", "ContextVM"]));
+        // None set: the field is left out.
+        let bare = shared(&service, &[("DEADHOP_RELAY_ATTRIBUTES", "none")]);
+        let info = route(&bare, &get("/", Some("application/nostr+json")), false);
+        let none: Value = serde_json::from_str(&body(&info)).unwrap();
+        assert!(none.get("attributes").is_none());
         assert_eq!(v["limitation"]["restricted_writes"], json!(true));
         assert_eq!(info.headers[0].1, "application/nostr+json");
 

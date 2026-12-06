@@ -122,6 +122,8 @@ pub struct Config {
     pub public: bool,
     pub name: String,
     pub description: String,
+    /// NIP-11 `attributes`: what this relay is, in PascalCase words.
+    pub attributes: Vec<String>,
     /// The addresses clients reach this relay at (for NIP-42 and the status page).
     pub public_urls: Vec<String>,
     /// Reverse proxies whose `X-Forwarded-For` (its last entry) is believed.
@@ -204,6 +206,39 @@ pub fn whitelist(inline: Option<&str>, file: Option<&str>) -> Result<Whitelist, 
 }
 
 type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// The NIP-11 `attributes` a relay advertises unless told otherwise.
+pub const ATTRIBUTES: [&str; 2] = ["Deadhop", "ContextVM"];
+
+/// `DEADHOP_RELAY_ATTRIBUTES`: comma-separated, at most 9, each PascalCase
+/// (letters only, starting with a capital), as NIP-11 asks. `none`: none.
+fn attributes(get: Get) -> Result<Vec<String>, String> {
+    let Some(raw) = get("DEADHOP_RELAY_ATTRIBUTES") else {
+        return Ok(ATTRIBUTES.map(String::from).to_vec());
+    };
+    if raw.trim() == "none" {
+        return Ok(Vec::new());
+    }
+    let list: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(String::from)
+        .collect();
+    if list.len() > 9 {
+        return Err("DEADHOP_RELAY_ATTRIBUTES takes at most 9 attributes".into());
+    }
+    match list.iter().find(|a| !pascal(a)) {
+        Some(bad) => Err(format!(
+            "DEADHOP_RELAY_ATTRIBUTES: '{bad}' is not PascalCase (letters only, starting with a capital)"
+        )),
+        None => Ok(list),
+    }
+}
+
+fn pascal(a: &str) -> bool {
+    a.starts_with(|c: char| c.is_ascii_uppercase()) && a.chars().all(|c| c.is_ascii_alphabetic())
+}
 
 /// A bounded whole number from `DEADHOP_RELAY_<suffix>`.
 fn num<T: TryFrom<u64>>(get: Get, suffix: &str, default: T, min: u64, max: u64) -> Result<T, String> {
@@ -380,6 +415,7 @@ impl Config {
                     "Carries deadhop ContextVM requests and replies for its whitelisted keys only.".into()
                 }
             }),
+            attributes: attributes(get)?,
             public_urls,
             trusted_proxies,
             allow_probe: flag(get, "DEADHOP_RELAY_ALLOW_PROBE", true)?,
@@ -638,6 +674,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn attributes_default_to_deadhop_and_contextvm() {
+        let c = config(&[(ENV_WHITELIST, HEX)]).unwrap();
+        assert_eq!(c.attributes, ["Deadhop", "ContextVM"]);
+        let c = config(&[
+            (ENV_WHITELIST, HEX),
+            ("DEADHOP_RELAY_ATTRIBUTES", " Private , ContextVM,,"),
+        ])
+        .unwrap();
+        assert_eq!(c.attributes, ["Private", "ContextVM"]);
+        let c = config(&[(ENV_WHITELIST, HEX), ("DEADHOP_RELAY_ATTRIBUTES", "none")]).unwrap();
+        assert!(c.attributes.is_empty());
+    }
+
+    #[test]
     fn refuses_bad_values() {
         for (k, v, want) in [
             ("DEADHOP_RELAY_MAX_CONNECTIONS", "0", "from 1 to 1000000"),
@@ -648,6 +698,14 @@ pub(crate) mod tests {
             ("DEADHOP_RELAY_TRUSTED_PROXIES", "proxy.local", "not an IP"),
             ("DEADHOP_RELAY_PUBLIC_URLS", "https://x", "ws:// or wss://"),
             ("DEADHOP_RELAY_NAME", &"n".repeat(65), "at most 64"),
+            ("DEADHOP_RELAY_ATTRIBUTES", "A,B,C,D,E,F,G,H,I,J", "at most 9"),
+            (
+                "DEADHOP_RELAY_ATTRIBUTES",
+                "Deadhop,context-vm",
+                "'context-vm' is not PascalCase",
+            ),
+            ("DEADHOP_RELAY_ATTRIBUTES", "deadhop", "'deadhop' is not PascalCase"),
+            ("DEADHOP_RELAY_ATTRIBUTES", "Nip11", "'Nip11' is not PascalCase"),
         ] {
             let e = config(&[(ENV_WHITELIST, HEX), (k, v)]).unwrap_err();
             assert!(e.contains(want), "{k}: {e}");
