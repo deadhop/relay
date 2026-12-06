@@ -49,6 +49,9 @@ impl Whitelist {
 pub struct Limits {
     pub max_connections: usize,
     pub reserved_connections: usize,
+    /// Open connections per address before probation. One deadhop service
+    /// opens a connection for each of its keys, and two more for each relay
+    /// check, all from one address; VPN and Tor exits are shared as well.
     pub connections_per_ip: usize,
     pub max_subscriptions: usize,
     pub max_filters: usize,
@@ -82,7 +85,7 @@ impl Default for Limits {
         Limits {
             max_connections: 512,
             reserved_connections: 32,
-            connections_per_ip: 8,
+            connections_per_ip: 32,
             max_subscriptions: 8,
             max_filters: 4,
             max_limit: 500,

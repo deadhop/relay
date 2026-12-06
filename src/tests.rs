@@ -880,6 +880,23 @@ async fn auth_must_name_a_public_url_when_there_are_some() {
 }
 
 #[tokio::test]
+async fn a_service_with_many_keys_fits_in_one_address_by_default() {
+    // Eight keys, a connection each, plus the two of a relay check, all from
+    // one address: none of them may go on probation (and be closed for not
+    // proving a whitelisted key) under the default limits.
+    let service = Keys::generate();
+    let r = start(&service, &[("DEADHOP_RELAY_TRUSTED_PROXIES", "127.0.0.1")]).await;
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        held.push(raw_with(&r, &[("X-Forwarded-For", "10.3.3.3")]).await);
+    }
+    assert_eq!(r.shared.probation.load(Relaxed), 0);
+    assert_eq!(r.shared.open.load(Relaxed), 10);
+    drop(held);
+    r.stop().await;
+}
+
+#[tokio::test]
 async fn one_address_cannot_take_every_probation_slot() {
     let service = Keys::generate();
     let r = start(
