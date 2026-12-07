@@ -815,6 +815,13 @@ fn the_command_line() {
     ])
     .unwrap();
     assert!(crate::summary(&c).contains("operator page off"));
+    assert!(crate::summary(&c).contains("active floor 16 per address"));
+    let any = config(&[
+        (ENV_WHITELIST, &Keys::generate().public_key().to_hex()),
+        ("DEADHOP_RELAY_EVICT_ACTIVE_MIN_CROWD", "0"),
+    ])
+    .unwrap();
+    assert!(crate::summary(&any).contains("active floor off"));
 }
 
 #[tokio::test]
@@ -974,6 +981,8 @@ async fn a_reconnecting_service_gets_what_arrived_while_it_was_away() {
 
 const PROXY: (&str, &str) = ("DEADHOP_RELAY_TRUSTED_PROXIES", "127.0.0.1");
 const NO_WAIT: (&str, &str) = ("DEADHOP_RELAY_EVICT_MIN_AGE_SECS", "0");
+/// Active connections of any address may be evicted.
+const NO_FLOOR: (&str, &str) = ("DEADHOP_RELAY_EVICT_ACTIVE_MIN_CROWD", "0");
 
 fn as_from(r: &Running, ip: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
     let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url(r)).unwrap();
@@ -1107,7 +1116,11 @@ async fn saturation_no_longer_locks_strangers_out() {
 #[tokio::test]
 async fn active_clients_outrank_quiet_ones_and_crowds_go_first() {
     let service = Keys::generate();
-    let r = start(&service, &[PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "6")]).await;
+    let r = start(
+        &service,
+        &[PROXY, NO_WAIT, NO_FLOOR, ("DEADHOP_RELAY_MAX_CONNECTIONS", "6")],
+    )
+    .await;
     // A: one quiet, three active. B: one quiet, one active.
     let (a, b) = ("10.1.0.1", "10.2.0.1");
     let mut socks = vec![quiet(&r, a).await, quiet(&r, b).await];
@@ -1174,7 +1187,11 @@ async fn a_newcomer_never_evicts_from_an_origin_no_bigger_than_its_own() {
 #[tokio::test]
 async fn the_service_is_never_evicted() {
     let service = Keys::generate();
-    let r = start(&service, &[PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "2")]).await;
+    let r = start(
+        &service,
+        &[PROXY, NO_WAIT, NO_FLOOR, ("DEADHOP_RELAY_MAX_CONNECTIONS", "2")],
+    )
+    .await;
     // The service: the oldest connection, and silent after its AUTH. From
     // the same address, an active client, which ranks as stronger.
     let s = "10.5.0.1";
@@ -1195,6 +1212,34 @@ async fn the_service_is_never_evicted() {
     assert_eq!(next(&mut svc).await, json!(["EOSE", "s"]));
     assert_eq!(r.shared.stats.evicted.load(Relaxed), 1);
     r.stop().await;
+}
+
+/// Newcomers spread over many addresses do not push out the customers who
+/// share one, unless the floor is lowered to their number; quiet connections
+/// are evicted whatever the floor.
+#[tokio::test]
+async fn active_clients_sharing_a_small_address_are_not_evicted() {
+    let service = Keys::generate();
+    for (floor, from_shared) in [(None, 0), (Some("6"), 1), (Some("0"), 5)] {
+        let mut env = vec![PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "8")];
+        env.extend(floor.map(|f| ("DEADHOP_RELAY_EVICT_ACTIVE_MIN_CROWD", f)));
+        let r = start(&service, &env).await;
+        let mut shared = vec![];
+        for _ in 0..6 {
+            shared.push(active(&r, "10.1.0.1").await.0);
+        }
+        let mut idle = vec![quiet(&r, "10.2.0.1").await, quiet(&r, "10.2.0.1").await];
+        // Six newcomers, each alone on its address.
+        let mut newcomers = vec![];
+        for i in 0..6 {
+            newcomers.push(quiet(&r, &format!("10.9.0.{i}")).await);
+        }
+        assert_eq!(evicted_of(&mut idle).await.len(), 1, "floor {floor:?}");
+        assert_eq!(evicted_of(&mut shared).await.len(), from_shared, "floor {floor:?}");
+        assert_eq!(r.shared.stats.evicted.load(Relaxed), 1 + from_shared as u64);
+        assert_eq!(r.shared.probation.load(Relaxed), 5 - from_shared);
+        r.stop().await;
+    }
 }
 
 /// Acceptance 5.

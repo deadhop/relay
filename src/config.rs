@@ -67,6 +67,9 @@ pub struct Limits {
     /// When full: how long a connection has to authenticate or subscribe
     /// before it counts as quiet.
     pub quiet_secs: u64,
+    /// When full: how many connections an address must hold before one that
+    /// authenticated or subscribed may be evicted; 0 is no floor.
+    pub evict_active_min_crowd: usize,
     /// Evictions one origin's newcomers may cause a minute; 0 turns eviction off.
     pub evictions_per_min: u32,
     /// Request heads one TCP peer may owe at once, when it is not a trusted
@@ -114,6 +117,7 @@ impl Limits {
         Rules {
             min_age: Duration::from_secs(self.evict_min_age_secs),
             quiet_after: Duration::from_secs(self.quiet_secs),
+            active_min_crowd: self.evict_active_min_crowd,
         }
     }
 }
@@ -128,6 +132,7 @@ impl Default for Limits {
             connections_per_v6_prefix: 128,
             evict_min_age_secs: 10,
             quiet_secs: 10,
+            evict_active_min_crowd: 16,
             evictions_per_min: 6,
             handshakes_per_ip: 8,
             max_subscriptions: 8,
@@ -423,6 +428,7 @@ impl Config {
             )?,
             evict_min_age_secs: num(get, "EVICT_MIN_AGE_SECS", d.evict_min_age_secs, 0, 3_600)?,
             quiet_secs: num(get, "QUIET_SECS", d.quiet_secs, 0, 3_600)?,
+            evict_active_min_crowd: num(get, "EVICT_ACTIVE_MIN_CROWD", d.evict_active_min_crowd, 0, 100_000)?,
             evictions_per_min: num(get, "EVICTIONS_PER_MIN", d.evictions_per_min, 0, 100_000)?,
             handshakes_per_ip: num(get, "HANDSHAKES_PER_IP", d.handshakes_per_ip, 0, 100_000)?,
             max_subscriptions: num(get, "MAX_SUBSCRIPTIONS", d.max_subscriptions, 1, 256)?,
@@ -744,11 +750,12 @@ pub(crate) mod tests {
                 d.connections_per_v6_prefix,
                 d.evict_min_age_secs,
                 d.quiet_secs,
+                d.evict_active_min_crowd,
                 d.evictions_per_min,
                 d.handshakes_per_ip,
                 d.handshake_secs
             ),
-            (128, 128, 10, 10, 6, 8, 5)
+            (128, 128, 10, 10, 16, 6, 8, 5)
         );
         assert_eq!(
             d.caps(),
@@ -762,7 +769,8 @@ pub(crate) mod tests {
             d.rules(),
             Rules {
                 min_age: Duration::from_secs(10),
-                quiet_after: Duration::from_secs(10)
+                quiet_after: Duration::from_secs(10),
+                active_min_crowd: 16
             }
         );
         // 0 is allowed everywhere here: off, or no wait.
@@ -771,6 +779,7 @@ pub(crate) mod tests {
             "CONNECTIONS_PER_V6_PREFIX",
             "EVICT_MIN_AGE_SECS",
             "QUIET_SECS",
+            "EVICT_ACTIVE_MIN_CROWD",
             "EVICTIONS_PER_MIN",
             "HANDSHAKES_PER_IP",
         ]
@@ -784,16 +793,18 @@ pub(crate) mod tests {
                 z.connections_per_v6_prefix,
                 z.evict_min_age_secs,
                 z.quiet_secs,
+                z.evict_active_min_crowd,
                 z.evictions_per_min,
                 z.handshakes_per_ip
             ),
-            (0, 0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0, 0)
         );
         for (k, v, want) in [
             ("CONNECTIONS_PER_V4_PREFIX", "1000001", "from 0 to 1000000"),
             ("CONNECTIONS_PER_V6_PREFIX", "-1", "from 0 to 1000000"),
             ("EVICT_MIN_AGE_SECS", "3601", "from 0 to 3600"),
             ("QUIET_SECS", "x", "from 0 to 3600"),
+            ("EVICT_ACTIVE_MIN_CROWD", "100001", "from 0 to 100000"),
             ("EVICTIONS_PER_MIN", "100001", "from 0 to 100000"),
             ("HANDSHAKES_PER_IP", "1.5", "from 0 to 100000"),
             ("HANDSHAKE_SECS", "0", "from 1 to 120"),

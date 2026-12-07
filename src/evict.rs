@@ -11,6 +11,11 @@
 //! newcomer has time to authenticate and subscribe before anyone can push it
 //! out. Only the evictable ones are listed here.
 //!
+//! A connection that authenticated or subscribed is also left alone unless
+//! its origin holds at least `EVICT_ACTIVE_MIN_CROWD` connections, so that
+//! newcomers spread over many addresses cannot push out customers who share
+//! one. Quiet connections have no such protection.
+//!
 //! The weakest, worst first, each rule breaking the ties of the one before:
 //! 1. quiet: it has not authenticated or subscribed, and either never sent a
 //!    message or has had `QUIET_SECS` to do so;
@@ -54,6 +59,9 @@ pub const MAX_IN_FLIGHT: usize = 64;
 pub struct Rules {
     pub min_age: Duration,
     pub quiet_after: Duration,
+    /// Connections an origin must hold before an engaged one of them may be
+    /// evicted; 0 is no such floor.
+    pub active_min_crowd: usize,
 }
 
 /// One connection, as the ranking sees it.
@@ -82,6 +90,7 @@ pub fn best(cands: &[Cand], newcomer: usize, r: &Rules) -> Option<usize> {
         .iter()
         .enumerate()
         .filter(|(_, c)| c.age >= r.min_age && c.crowd > newcomer)
+        .filter(|(_, c)| !c.engaged || c.crowd >= r.active_min_crowd)
         .max_by_key(|(_, c)| (c.is_quiet(r), c.crowd, c.idle))
         .map(|(i, _)| i)
 }
@@ -259,6 +268,7 @@ mod tests {
         Rules {
             min_age: 10 * S,
             quiet_after: 10 * S,
+            active_min_crowd: 0,
         }
     }
 
@@ -298,6 +308,34 @@ mod tests {
         assert_eq!(best(&c, 3, &r), None);
         assert_eq!(best(&c, 2, &r), Some(0));
         assert_eq!(best(&[], 0, &r), None);
+    }
+
+    #[test]
+    fn engaged_connections_need_a_crowded_origin() {
+        let floor = |active_min_crowd| Rules {
+            active_min_crowd,
+            ..rules()
+        };
+        let shared = [cand(60, 60, false, true, 8)];
+        // No floor: fairness alone decides.
+        assert_eq!(best(&shared, 1, &floor(0)), Some(0));
+        // The default spares a small shared address, up to its edge.
+        assert_eq!(best(&shared, 1, &floor(16)), None);
+        assert_eq!(best(&[cand(60, 60, false, true, 15)], 1, &floor(16)), None);
+        assert_eq!(best(&[cand(60, 60, false, true, 16)], 1, &floor(16)), Some(0));
+        // Fairness still applies above the floor.
+        assert_eq!(best(&[cand(60, 60, false, true, 16)], 16, &floor(16)), None);
+        // Unengaged connections have no floor, quiet or not yet.
+        assert_eq!(best(&[cand(60, 60, true, false, 2)], 1, &floor(16)), Some(0));
+        let late = Rules {
+            quiet_after: 99 * S,
+            ..floor(16)
+        };
+        assert_eq!(best(&[cand(60, 60, false, false, 2)], 1, &late), Some(0));
+        // A floor no origin reaches: only unengaged ones are ever evicted.
+        let c = [cand(60, 60, false, true, 900), cand(60, 1, true, false, 2)];
+        assert_eq!(best(&c, 1, &floor(100_000)), Some(1));
+        assert_eq!(best(&c[..1], 1, &floor(100_000)), None);
     }
 
     fn conns(n: u64, from: u64) -> Vec<Arc<Conn>> {

@@ -69,9 +69,13 @@ pub fn summary(c: &Config) -> String {
     );
     let off = |n: u64, what: String| if n == 0 { "off".to_string() } else { what };
     s += &format!(
-        "when full     evict after {}s, quiet after {}s, {}; per /24 {}, per /48 {}; handshakes per peer {}\n",
+        "when full     evict after {}s, quiet after {}s, active floor {}, {}; per /24 {}, per /48 {}; handshakes per peer {}\n",
         l.evict_min_age_secs,
         l.quiet_secs,
+        off(
+            l.evict_active_min_crowd as u64,
+            format!("{} per address", l.evict_active_min_crowd)
+        ),
         off(
             u64::from(l.evictions_per_min),
             format!("{} evictions/min per address", l.evictions_per_min)

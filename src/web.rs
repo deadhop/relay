@@ -259,6 +259,7 @@ fn limits(sh: &Shared) -> Value {
         "connections_per_v6_prefix": l.connections_per_v6_prefix,
         "evict_min_age_secs": l.evict_min_age_secs,
         "quiet_secs": l.quiet_secs,
+        "evict_active_min_crowd": l.evict_active_min_crowd,
         "evictions_per_min": l.evictions_per_min,
         "handshakes_per_ip": l.handshakes_per_ip,
         "max_subscriptions": l.max_subscriptions,
