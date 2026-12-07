@@ -1,13 +1,25 @@
 {
   "attack": {
     "closed_by_relay": 192,
-    "connects": 735,
-    "held_at_end": 543,
-    "held_before_probes": 543,
-    "turned_away": 7885
+    "connects": 719,
+    "held_at_end": 527,
+    "held_before_probes": 527,
+    "turned_away": 10147
   },
   "attack_addresses": 19,
   "attack_sockets": 600,
+  "incumbents": {
+    "own_address": {
+      "close_reasons": {},
+      "connected": 8,
+      "still_connected_at_end": 8
+    },
+    "shared_address": {
+      "close_reasons": {},
+      "connected": 8,
+      "still_connected_at_end": 8
+    }
+  },
   "max_connections": "512",
   "mode": "engaged",
   "probe_connect_ms_median": null,
@@ -105,7 +117,7 @@
     "evicted_quiet": null,
     "probation": 32,
     "probation_closed": 192,
-    "turned_away": 7905
+    "turned_away": 10167
   },
   "relay_before_probes": {
     "connections": 544,
@@ -113,8 +125,8 @@
     "evicted_quiet": null,
     "probation": 32,
     "probation_closed": 64,
-    "turned_away": 3420
+    "turned_away": 4380
   },
-  "relay_rss_kib": 12344,
+  "relay_rss_kib": 12616,
   "version": "0.3.1"
 }

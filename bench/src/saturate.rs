@@ -8,6 +8,11 @@
 //! `engaged` mode each also authenticates as a fresh key and subscribes, as a
 //! smarter attacker would (it costs one frame each).
 //!
+//! Before the attack starts, an incumbent cohort connects: 8 engaged clients
+//! sharing one address and 8 engaged clients each on its own address. They
+//! stay connected (answering pings) and the run reports how many are still
+//! connected at the end, and why the relay closed the others.
+//!
 //! After `warmup` seconds (past the relay's 10 s eviction age), `probes`
 //! clients, one a second, each from its own address, try what a customer
 //! does: connect, authenticate, subscribe, send a request to the whitelisted
@@ -17,8 +22,9 @@
 //! The relay's MAX_CONNECTIONS comes from BENCH_MAX_CONNECTIONS (512 here);
 //! BENCH_HOLD_SECS keeps the relay up at the end, for a look at its pages.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -29,7 +35,7 @@ use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::{authenticate, free_port, reqwest_stats, rss_kib, service, start_relay, text, Counters, Ws};
+use crate::{authenticate, connect, free_port, reqwest_stats, rss_kib, service, start_relay, text, Counters, Ws};
 
 #[derive(Default)]
 struct Attack {
@@ -37,6 +43,61 @@ struct Attack {
     connects: AtomicU64,
     turned_away: AtomicU64,
     closed_by_relay: AtomicU64,
+}
+
+/// A cohort of legitimate clients connected before the attack.
+#[derive(Default)]
+struct Incumbents {
+    connected: AtomicU64,
+    still_connected: AtomicU64,
+    close_reasons: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Incumbents {
+    fn report(&self) -> Value {
+        json!({
+            "connected": self.connected.load(Relaxed),
+            "still_connected_at_end": self.still_connected.load(Relaxed),
+            "close_reasons": *self.close_reasons.lock().unwrap(),
+        })
+    }
+}
+
+/// One engaged incumbent: connect, authenticate as a fresh key, subscribe,
+/// then keep reading (answering pings) in a task until the relay closes it.
+async fn incumbent(port: u16, ip: String, cohort: Arc<Incumbents>, stop: Arc<AtomicBool>) {
+    let Some(mut ws) = connect(port, &ip).await else {
+        return;
+    };
+    let keys = Keys::generate();
+    authenticate(&mut ws, port, &keys).await;
+    let _ = ws
+        .send(text(json!(["REQ", "me", {"#p": [keys.public_key().to_hex()]}])))
+        .await;
+    cohort.connected.fetch_add(1, Relaxed);
+    cohort.still_connected.fetch_add(1, Relaxed);
+    tokio::spawn(async move {
+        let reason = loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(f))) => {
+                    let why = f.map(|f| f.reason.to_string()).unwrap_or_default();
+                    break if why.is_empty() {
+                        "close frame, no reason".to_string()
+                    } else {
+                        why
+                    };
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => break format!("error: {e}"),
+                None => break "ended without a close frame".to_string(),
+            }
+        };
+        if stop.load(Relaxed) {
+            return;
+        }
+        cohort.still_connected.fetch_sub(1, Relaxed);
+        *cohort.close_reasons.lock().unwrap().entry(reason).or_insert(0) += 1;
+    });
 }
 
 /// One WebSocket handshake from `ip`, no retries: the socket, or the error.
@@ -177,6 +238,11 @@ pub async fn run(a: &[String]) {
 
     let attack = Arc::new(Attack::default());
     let attack_stop = Arc::new(AtomicBool::new(false));
+    let (shared, own) = (Arc::new(Incumbents::default()), Arc::new(Incumbents::default()));
+    for k in 0..8 {
+        incumbent(port, "13.0.0.1".into(), shared.clone(), attack_stop.clone()).await;
+        incumbent(port, format!("13.1.{k}.1"), own.clone(), attack_stop.clone()).await;
+    }
     let mut tasks = vec![];
     for i in 0..sockets {
         let j = i % addresses;
@@ -231,6 +297,7 @@ pub async fn run(a: &[String]) {
     }
     let stats = reqwest_stats(stats_port).await;
     let held_after = attack.held.load(Relaxed);
+    let incumbents = json!({"shared_address": shared.report(), "own_address": own.report()});
     attack_stop.store(true, Relaxed);
     stop.store(true, Relaxed);
     let _ = relay.kill();
@@ -259,6 +326,7 @@ pub async fn run(a: &[String]) {
             "turned_away": attack.turned_away.load(Relaxed),
             "closed_by_relay": attack.closed_by_relay.load(Relaxed),
         },
+        "incumbents": incumbents,
         "probes": probes,
         "probes_served": served.len(),
         "probe_outcomes": outcomes,
@@ -276,7 +344,8 @@ pub async fn run(a: &[String]) {
             "mode": result["mode"], "version": result["version"], "addresses": addresses,
             "served": format!("{}/{}", served.len(), probes), "outcomes": result["probe_outcomes"],
             "connect_ms": result["probe_connect_ms_median"], "rtt_ms": result["probe_round_trip_ms_median"],
-            "attack": result["attack"], "relay": result["relay_at_end"], "rss_kib": rss,
+            "attack": result["attack"], "incumbents": result["incumbents"],
+            "relay": result["relay_at_end"], "rss_kib": rss,
         }))
         .unwrap()
     );
