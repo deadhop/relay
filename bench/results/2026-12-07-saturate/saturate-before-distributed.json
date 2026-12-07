@@ -4,7 +4,7 @@
     "connects": 719,
     "held_at_end": 527,
     "held_before_probes": 527,
-    "turned_away": 10147
+    "turned_away": 10074
   },
   "attack_addresses": 600,
   "attack_sockets": 600,
@@ -117,7 +117,7 @@
     "evicted_quiet": null,
     "probation": 32,
     "probation_closed": 192,
-    "turned_away": 10167
+    "turned_away": 10094
   },
   "relay_before_probes": {
     "connections": 544,
@@ -127,6 +127,6 @@
     "probation_closed": 64,
     "turned_away": 4380
   },
-  "relay_rss_kib": 11904,
+  "relay_rss_kib": 11740,
   "version": "0.3.1"
 }

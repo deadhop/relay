@@ -1,10 +1,10 @@
 {
   "attack": {
-    "closed_by_relay": 290,
-    "connects": 797,
+    "closed_by_relay": 319,
+    "connects": 826,
     "held_at_end": 507,
     "held_before_probes": 527,
-    "turned_away": 10954
+    "turned_away": 10901
   },
   "attack_addresses": 19,
   "attack_sockets": 600,
@@ -22,131 +22,131 @@
   },
   "max_connections": "512",
   "mode": "quiet",
-  "probe_connect_ms_median": 0.292747,
+  "probe_connect_ms_median": 0.483315,
   "probe_outcomes": {
     "served": 20
   },
   "probe_results": [
     {
-      "connect_ms": 0.248997,
+      "connect_ms": 0.400688,
       "outcome": "served",
-      "round_trip_ms": 0.320245
+      "round_trip_ms": 0.423107
     },
     {
-      "connect_ms": 0.498119,
+      "connect_ms": 0.254222,
       "outcome": "served",
-      "round_trip_ms": 0.312538
+      "round_trip_ms": 0.394063
     },
     {
-      "connect_ms": 0.31270400000000004,
+      "connect_ms": 1.29761,
       "outcome": "served",
-      "round_trip_ms": 0.29783000000000004
+      "round_trip_ms": 1.658045
     },
     {
-      "connect_ms": 0.212081,
+      "connect_ms": 0.7167859999999999,
       "outcome": "served",
-      "round_trip_ms": 0.318747
+      "round_trip_ms": 0.739746
     },
     {
-      "connect_ms": 0.297746,
+      "connect_ms": 0.862502,
       "outcome": "served",
-      "round_trip_ms": 0.30645500000000003
+      "round_trip_ms": 0.793332
     },
     {
-      "connect_ms": 0.21420599999999998,
+      "connect_ms": 0.374644,
       "outcome": "served",
-      "round_trip_ms": 0.344079
+      "round_trip_ms": 0.302307
     },
     {
-      "connect_ms": 0.23107999999999998,
+      "connect_ms": 0.27418000000000003,
       "outcome": "served",
-      "round_trip_ms": 0.29803799999999997
+      "round_trip_ms": 0.5236919999999999
     },
     {
-      "connect_ms": 0.334538,
+      "connect_ms": 0.483315,
       "outcome": "served",
-      "round_trip_ms": 0.5330349999999999
+      "round_trip_ms": 0.361309
     },
     {
-      "connect_ms": 0.326955,
+      "connect_ms": 0.389477,
       "outcome": "served",
-      "round_trip_ms": 0.296955
+      "round_trip_ms": 0.34647500000000003
     },
     {
-      "connect_ms": 0.276872,
+      "connect_ms": 0.309181,
       "outcome": "served",
-      "round_trip_ms": 0.317788
+      "round_trip_ms": 0.306764
     },
     {
-      "connect_ms": 0.26141400000000004,
+      "connect_ms": 0.338682,
       "outcome": "served",
-      "round_trip_ms": 0.315955
+      "round_trip_ms": 0.307222
     },
     {
-      "connect_ms": 0.6653260000000001,
+      "connect_ms": 3.141849,
       "outcome": "served",
-      "round_trip_ms": 0.337663
+      "round_trip_ms": 0.43227
     },
     {
-      "connect_ms": 0.33891299999999996,
+      "connect_ms": 0.455312,
       "outcome": "served",
-      "round_trip_ms": 0.539119
+      "round_trip_ms": 0.445019
     },
     {
-      "connect_ms": 0.30237200000000003,
+      "connect_ms": 0.404476,
       "outcome": "served",
-      "round_trip_ms": 0.286997
+      "round_trip_ms": 0.645986
     },
     {
-      "connect_ms": 0.266914,
+      "connect_ms": 0.937957,
       "outcome": "served",
-      "round_trip_ms": 0.332455
+      "round_trip_ms": 0.751157
     },
     {
-      "connect_ms": 0.262247,
+      "connect_ms": 0.431268,
       "outcome": "served",
-      "round_trip_ms": 0.352579
+      "round_trip_ms": 2.601235
     },
     {
-      "connect_ms": 0.292747,
+      "connect_ms": 0.748031,
       "outcome": "served",
-      "round_trip_ms": 0.46149500000000004
+      "round_trip_ms": 2.72453
     },
     {
-      "connect_ms": 0.230206,
+      "connect_ms": 1.770448,
       "outcome": "served",
-      "round_trip_ms": 0.312372
+      "round_trip_ms": 0.24476
     },
     {
-      "connect_ms": 0.279539,
+      "connect_ms": 0.632984,
       "outcome": "served",
-      "round_trip_ms": 0.335705
+      "round_trip_ms": 0.6491929999999999
     },
     {
-      "connect_ms": 0.33412200000000003,
+      "connect_ms": 0.520271,
       "outcome": "served",
-      "round_trip_ms": 0.375038
+      "round_trip_ms": 0.68886
     }
   ],
-  "probe_round_trip_ms_median": 0.320245,
+  "probe_round_trip_ms_median": 0.5236919999999999,
   "probes": 20,
   "probes_served": 20,
   "relay_at_end": {
     "connections": 544,
-    "evicted": 98,
-    "evicted_quiet": 98,
+    "evicted": 127,
+    "evicted_quiet": 127,
     "probation": 32,
     "probation_closed": 192,
-    "turned_away": 10954
+    "turned_away": 10901
   },
   "relay_before_probes": {
     "connections": 544,
-    "evicted": 16,
-    "evicted_quiet": 16,
+    "evicted": 18,
+    "evicted_quiet": 18,
     "probation": 32,
     "probation_closed": 64,
-    "turned_away": 4364
+    "turned_away": 4362
   },
-  "relay_rss_kib": 11968,
+  "relay_rss_kib": 11992,
   "version": "0.4.0"
 }

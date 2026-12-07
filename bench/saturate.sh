@@ -20,5 +20,6 @@ while read -r name sockets addresses mode; do
 done <<'RUNS'
 quiet       600  19 quiet
 engaged     600  19 engaged
+engaged-40  600  40 engaged
 distributed 600 600 quiet
 RUNS
