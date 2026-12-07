@@ -43,6 +43,9 @@ pub struct Admission {
     pub sh: Arc<Shared>,
     pub origin: Origin,
     pub probation: bool,
+    /// Still counted for its origin: false once evicted, which stops the
+    /// count at the moment of eviction.
+    pub counted: bool,
 }
 
 impl Admission {
@@ -57,7 +60,12 @@ impl Admission {
             sh.probation.fetch_add(1, Relaxed);
             n.probation.fetch_add(1, Relaxed);
         }
-        Admission { sh, origin, probation }
+        Admission {
+            sh,
+            origin,
+            probation,
+            counted: true,
+        }
     }
 
     fn end_probation(&mut self) {
@@ -66,7 +74,7 @@ impl Admission {
             self.sh.probation.fetch_sub(1, Relaxed);
             let n = self.sh.net(self.origin.network()).expect(COUNTED);
             n.probation.fetch_sub(1, Relaxed);
-            lock(&self.sh.origins).end_probation(self.origin);
+            lock(&self.sh.gate).origins.end_probation(self.origin);
         }
     }
 }
@@ -81,7 +89,9 @@ impl Drop for Admission {
             .fetch_sub(1, Relaxed);
         self.sh.open.fetch_sub(1, Relaxed);
         self.sh.stats.connections_open.fetch_sub(1, Relaxed);
-        lock(&self.sh.origins).disconnect(self.origin);
+        if self.counted {
+            lock(&self.sh.gate).origins.disconnect(self.origin);
+        }
     }
 }
 
@@ -115,6 +125,8 @@ struct Session {
     bucket: Bucket,
     strikes: u32,
     probation_until: Option<Instant>,
+    /// Authenticated or subscribed, as last told to the eviction registry.
+    engaged: bool,
 }
 
 impl Session {
@@ -163,6 +175,17 @@ impl Session {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// Tell the eviction registry whether this connection now counts as
+    /// engaged (it proved a key, or holds a subscription). Done before the
+    /// answer is queued, so a client that has its answer is ranked by it.
+    fn engage(&mut self) {
+        let engaged = self.conn.has_readers() || !self.subs.is_empty();
+        if engaged != self.engaged {
+            self.engaged = engaged;
+            lock(&self.sh.gate).registry.engage(self.conn.id, engaged);
+        }
     }
 
     fn refuse(&self, r: Reason) {
@@ -289,13 +312,14 @@ impl Session {
         lock(&self.sh.store).forget_ephemeral(&stored);
         let frames: Vec<String> = stored.iter().map(|e| frames.frame(e)).collect();
         self.sh.stats.subscriptions.fetch_add(1, Relaxed);
+        if !self.subs.contains(&id) {
+            self.subs.push(id.clone());
+        }
+        self.engage();
         for f in frames {
             self.send(f);
         }
         self.send(text(&("EOSE", &id)));
-        if !self.subs.contains(&id) {
-            self.subs.push(id);
-        }
     }
 
     fn close(&mut self, raw: &RawValue) {
@@ -303,6 +327,7 @@ impl Session {
         self.sh.hub.unsubscribe(self.conn.id, &id);
         self.subs.retain(|s| *s != id);
         self.pending.retain(|p| p.id != id);
+        self.engage();
     }
 
     fn auth(&mut self, raw: &RawValue) {
@@ -318,10 +343,13 @@ impl Session {
                 self.conn.set_other();
                 self.conn.add_reader(k);
                 self.sh.stats.auth_other.fetch_add(1, Relaxed);
+                self.engage();
                 self.ok(&id, true, "");
                 self.release_pending();
             }
             Ok(k) => {
+                // A whitelisted key's connection is never evicted.
+                lock(&self.sh.gate).registry.remove(self.conn.id);
                 self.conn.add_reader(k);
                 if self.conn.add_authed(k) {
                     self.sh.stats.auth_ok.fetch_add(1, Relaxed);
@@ -472,9 +500,12 @@ async fn pump(
     }
 }
 
-/// Why a connection was told to close: its writer failed, or it read too slowly.
+/// Why a connection was told to close: it was evicted, its writer failed,
+/// or it read too slowly.
 pub fn kill_reason(conn: &Conn, sh: &Shared) -> &'static str {
-    if conn.is_gone() {
+    if conn.is_evicted() {
+        "evicted"
+    } else if conn.is_gone() {
         "connection lost"
     } else {
         sh.stats.slow_closed.fetch_add(1, Relaxed);
@@ -489,11 +520,18 @@ pub fn challenge() -> String {
     hex::encode(b)
 }
 
-/// Serve one upgraded connection until it closes.
-pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch::Receiver<bool>) {
+/// Serve one upgraded connection until it closes. `conn` was admitted (and,
+/// if evictable, listed) with `adm`; `rx` is its queue.
+pub async fn run(
+    adm: Admission,
+    conn: Arc<Conn>,
+    rx: mpsc::UnboundedReceiver<Out>,
+    ws: Ws,
+    host: Option<&str>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let sh = adm.sh.clone();
     let lim = sh.cfg.limits.clone();
-    let (conn, rx) = Conn::new(sh.next_id(), lim.queue_bytes, lim.trusted_queue_bytes);
     let (sink, mut stream) = ws.split();
     let network = adm.origin.network();
     let writer = tokio::spawn(write_loop(sink, rx, conn.clone(), sh.clone(), network));
@@ -509,6 +547,7 @@ pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch
         probation_until: adm
             .probation
             .then(|| Instant::now() + Duration::from_secs(lim.auth_grace_secs)),
+        engaged: false,
         sh: sh.clone(),
         adm,
     };
@@ -523,6 +562,7 @@ pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch
             msg = stream.next() => match msg {
                 Some(Ok(Message::Text(t))) => {
                     last_seen = Instant::now();
+                    conn.heard(last_seen.into_std());
                     sh.stats.bytes_in.fetch_add(t.len() as u64, Relaxed);
                     sh.net(network).expect(COUNTED).bytes_in.fetch_add(t.len() as u64, Relaxed);
                     if s.handle(t.as_str()).is_break() {
@@ -531,6 +571,7 @@ pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch
                 }
                 Some(Ok(Message::Binary(_))) => {
                     last_seen = Instant::now();
+                    conn.heard(last_seen.into_std());
                     s.notice("invalid: binary messages are not supported");
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break "bye",
@@ -547,6 +588,10 @@ pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch
             _ = shutdown.changed() => break "shutting down",
         }
     };
+    // Closing already: nobody may pick it as a victim now. After this it
+    // cannot be evicted, so whether it was is settled.
+    lock(&sh.gate).registry.remove(conn.id);
+    s.adm.counted = !conn.is_evicted();
     for id in &s.subs {
         sh.hub.unsubscribe(conn.id, id);
     }
@@ -562,6 +607,10 @@ pub async fn run(adm: Admission, ws: Ws, host: Option<&str>, mut shutdown: watch
     // A peer that stops reading cannot hold the task open.
     let _ = tokio::time::timeout(Duration::from_secs(FLUSH_SECS), writer).await;
     drop(s);
+    // Its slot is free now (the admission is gone): one eviction fewer in flight.
+    if conn.is_evicted() {
+        lock(&sh.gate).evicting -= 1;
+    }
 }
 
 #[cfg(test)]
@@ -613,6 +662,9 @@ mod tests {
         assert!(c.is_dead());
         assert_eq!(kill_reason(&c, &sh), "connection lost");
         assert_eq!(sh.stats.slow_closed.load(Relaxed), 1);
+        c.evict();
+        assert_eq!(kill_reason(&c, &sh), "evicted");
+        assert_eq!(sh.stats.slow_closed.load(Relaxed), 1, "an eviction is not slowness");
     }
 
     #[test]

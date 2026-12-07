@@ -137,6 +137,8 @@ pub struct NetStats {
     /// Connections turned away: over the limits, a peer that is not the
     /// daemon, or no identity where one was required.
     pub turned_away: AtomicU64,
+    /// Connections closed to make room when the relay was full.
+    pub evicted: AtomicU64,
     pub accepted: AtomicU64,
     pub refused: [AtomicU64; 7],
     pub bytes_in: AtomicU64,
@@ -154,6 +156,7 @@ impl NetStats {
             probation: AtomicUsize::new(0),
             total: AtomicU64::new(0),
             turned_away: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
             accepted: AtomicU64::new(0),
             refused: Default::default(),
             bytes_in: AtomicU64::new(0),

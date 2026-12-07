@@ -4,8 +4,11 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use crate::event::{hex_bytes, Key};
+use crate::evict::Rules;
+use crate::limits::Caps;
 use crate::networks::{Adapter, Network, OVERLAYS};
 
 /// The keys this relay carries traffic for, with the operator's label for each.
@@ -53,6 +56,22 @@ pub struct Limits {
     /// opens a connection for each of its keys, and two more for each relay
     /// check, all from one address; VPN and Tor exits are shared as well.
     pub connections_per_ip: usize,
+    /// Open connections per IPv4 /24 before probation, on top of the
+    /// per-address cap; 0 is off. Generous: carrier-grade NAT puts many
+    /// people behind one block.
+    pub connections_per_v4_prefix: usize,
+    /// The same for an IPv6 /48.
+    pub connections_per_v6_prefix: usize,
+    /// When full: how old a connection must be before it may be evicted.
+    pub evict_min_age_secs: u64,
+    /// When full: how long a connection has to authenticate or subscribe
+    /// before it counts as quiet.
+    pub quiet_secs: u64,
+    /// Evictions one origin's newcomers may cause a minute; 0 turns eviction off.
+    pub evictions_per_min: u32,
+    /// Request heads one TCP peer may owe at once, when it is not a trusted
+    /// proxy; 0 is off.
+    pub handshakes_per_ip: usize,
     pub max_subscriptions: usize,
     pub max_filters: usize,
     pub max_limit: usize,
@@ -80,12 +99,37 @@ pub struct Limits {
     pub trusted_queue_bytes: usize,
 }
 
+impl Limits {
+    /// The caps an origin is held to before probation.
+    pub fn caps(&self) -> Caps {
+        Caps {
+            per_origin: self.connections_per_ip,
+            per_v4_prefix: self.connections_per_v4_prefix,
+            per_v6_prefix: self.connections_per_v6_prefix,
+        }
+    }
+
+    /// What makes a connection evictable and quiet when the relay is full.
+    pub fn rules(&self) -> Rules {
+        Rules {
+            min_age: Duration::from_secs(self.evict_min_age_secs),
+            quiet_after: Duration::from_secs(self.quiet_secs),
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_connections: 512,
             reserved_connections: 32,
             connections_per_ip: 32,
+            connections_per_v4_prefix: 128,
+            connections_per_v6_prefix: 128,
+            evict_min_age_secs: 10,
+            quiet_secs: 10,
+            evictions_per_min: 6,
+            handshakes_per_ip: 8,
             max_subscriptions: 8,
             max_filters: 4,
             max_limit: 500,
@@ -102,7 +146,7 @@ impl Default for Limits {
             open_max_event_bytes: 128 * 1024,
             open_store_max_events: 5_000,
             idle_secs: 300,
-            handshake_secs: 10,
+            handshake_secs: 5,
             auth_grace_secs: 5,
             max_event_age_secs: 600,
             queue_bytes: 1024 * 1024,
@@ -363,6 +407,24 @@ impl Config {
             max_connections: num(get, "MAX_CONNECTIONS", d.max_connections, 1, 1_000_000)?,
             reserved_connections: num(get, "RESERVED_CONNECTIONS", d.reserved_connections, 0, 10_000)?,
             connections_per_ip: num(get, "CONNECTIONS_PER_IP", d.connections_per_ip, 1, 100_000)?,
+            connections_per_v4_prefix: num(
+                get,
+                "CONNECTIONS_PER_V4_PREFIX",
+                d.connections_per_v4_prefix,
+                0,
+                1_000_000,
+            )?,
+            connections_per_v6_prefix: num(
+                get,
+                "CONNECTIONS_PER_V6_PREFIX",
+                d.connections_per_v6_prefix,
+                0,
+                1_000_000,
+            )?,
+            evict_min_age_secs: num(get, "EVICT_MIN_AGE_SECS", d.evict_min_age_secs, 0, 3_600)?,
+            quiet_secs: num(get, "QUIET_SECS", d.quiet_secs, 0, 3_600)?,
+            evictions_per_min: num(get, "EVICTIONS_PER_MIN", d.evictions_per_min, 0, 100_000)?,
+            handshakes_per_ip: num(get, "HANDSHAKES_PER_IP", d.handshakes_per_ip, 0, 100_000)?,
             max_subscriptions: num(get, "MAX_SUBSCRIPTIONS", d.max_subscriptions, 1, 256)?,
             max_filters: num(get, "MAX_FILTERS", d.max_filters, 1, 64)?,
             max_limit: num(get, "MAX_LIMIT", d.max_limit, 1, 100_000)?,
@@ -671,6 +733,75 @@ pub(crate) mod tests {
                 .unwrap()
                 .allow_probe
         );
+    }
+
+    #[test]
+    fn saturation_settings() {
+        let d = config(&[(ENV_WHITELIST, HEX)]).unwrap().limits;
+        assert_eq!(
+            (
+                d.connections_per_v4_prefix,
+                d.connections_per_v6_prefix,
+                d.evict_min_age_secs,
+                d.quiet_secs,
+                d.evictions_per_min,
+                d.handshakes_per_ip,
+                d.handshake_secs
+            ),
+            (128, 128, 10, 10, 6, 8, 5)
+        );
+        assert_eq!(
+            d.caps(),
+            Caps {
+                per_origin: 32,
+                per_v4_prefix: 128,
+                per_v6_prefix: 128
+            }
+        );
+        assert_eq!(
+            d.rules(),
+            Rules {
+                min_age: Duration::from_secs(10),
+                quiet_after: Duration::from_secs(10)
+            }
+        );
+        // 0 is allowed everywhere here: off, or no wait.
+        let zero = [
+            "CONNECTIONS_PER_V4_PREFIX",
+            "CONNECTIONS_PER_V6_PREFIX",
+            "EVICT_MIN_AGE_SECS",
+            "QUIET_SECS",
+            "EVICTIONS_PER_MIN",
+            "HANDSHAKES_PER_IP",
+        ]
+        .map(|k| format!("DEADHOP_RELAY_{k}"));
+        let mut pairs: Vec<(&str, &str)> = zero.iter().map(|k| (k.as_str(), "0")).collect();
+        pairs.push((ENV_WHITELIST, HEX));
+        let z = config(&pairs).unwrap().limits;
+        assert_eq!(
+            (
+                z.connections_per_v4_prefix,
+                z.connections_per_v6_prefix,
+                z.evict_min_age_secs,
+                z.quiet_secs,
+                z.evictions_per_min,
+                z.handshakes_per_ip
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+        for (k, v, want) in [
+            ("CONNECTIONS_PER_V4_PREFIX", "1000001", "from 0 to 1000000"),
+            ("CONNECTIONS_PER_V6_PREFIX", "-1", "from 0 to 1000000"),
+            ("EVICT_MIN_AGE_SECS", "3601", "from 0 to 3600"),
+            ("QUIET_SECS", "x", "from 0 to 3600"),
+            ("EVICTIONS_PER_MIN", "100001", "from 0 to 100000"),
+            ("HANDSHAKES_PER_IP", "1.5", "from 0 to 100000"),
+            ("HANDSHAKE_SECS", "0", "from 1 to 120"),
+        ] {
+            let name = format!("DEADHOP_RELAY_{k}");
+            let e = config(&[(ENV_WHITELIST, HEX), (name.as_str(), v)]).unwrap_err();
+            assert!(e.contains(want) && e.contains(k), "{k}: {e}");
+        }
     }
 
     #[test]

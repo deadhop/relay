@@ -15,9 +15,10 @@ use std::time::Instant;
 
 use crate::config::Config;
 use crate::event::{leading_zero_bits, Event, Key, ANNOUNCE_KINDS, AUTH, CTXVM, GIFT_WRAP, MESSAGE_KINDS};
+use crate::evict::Gate;
 use crate::filter::Filter;
 use crate::hub::{Conn, Hub};
-use crate::limits::{unix_now, Bucket, Origin, Origins};
+use crate::limits::{unix_now, Bucket, Handshakes, Origin, Origins};
 use crate::networks::{NetStats, Network};
 use crate::stats::{Reason, Stats};
 use crate::store::{Seen, Store, Writer};
@@ -30,6 +31,13 @@ pub const MAX_FUTURE_SECS: u64 = 900;
 pub const AUTH_WINDOW_SECS: u64 = 600;
 /// Event ids remembered to spot duplicates.
 pub const SEEN_IDS: usize = 200_000;
+
+/// A random seed for sampling whom to evict, so nobody can predict it.
+pub fn seed() -> u64 {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).expect("the system has randomness");
+    u64::from_le_bytes(b)
+}
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -66,7 +74,11 @@ pub struct Shared {
     pub hub: Hub,
     pub store: Mutex<Store>,
     seen: Mutex<Seen>,
-    pub origins: Mutex<Origins>,
+    /// Origins, the evictable connections and evictions in flight: what
+    /// admission decides on, under one lock.
+    pub gate: Mutex<Gate>,
+    /// Request heads owed per TCP peer, on a direct deployment.
+    pub peers: Mutex<Handshakes>,
     probes: Mutex<Bucket>,
     next_id: AtomicU64,
     /// Open WebSocket connections, probation included.
@@ -96,7 +108,11 @@ impl Shared {
                 cfg.limits.open_store_max_events,
             )),
             seen: Mutex::new(Seen::new(SEEN_IDS)),
-            origins: Mutex::new(Origins::new(cfg.limits.public_events_per_min)),
+            gate: Mutex::new(Gate::new(
+                Origins::new(cfg.limits.public_events_per_min, cfg.limits.evictions_per_min),
+                seed(),
+            )),
+            peers: Mutex::new(Handshakes::default()),
             probes: Mutex::new(Bucket::per_minute(cfg.limits.probes_per_min, now)),
             next_id: AtomicU64::new(1),
             open: AtomicUsize::new(0),
@@ -197,7 +213,7 @@ impl Shared {
         if self.cfg.allow_probe && is_probe(e) {
             // The sender's own budget first, so one address cannot spend
             // everyone's health checks.
-            if !lock(&self.origins).take_event(origin, now) {
+            if !lock(&self.gate).origins.take_event(origin, now) {
                 return refuse(
                     Reason::RateLimited,
                     "rate-limited: too many events from your address; slow down",
@@ -240,7 +256,7 @@ impl Shared {
 
     /// The sender address's event budget, then proof of work.
     fn budget(&self, e: &Event, origin: Origin, now: Instant, writer: Writer) -> Verdict {
-        if !lock(&self.origins).take_event(origin, now) {
+        if !lock(&self.gate).origins.take_event(origin, now) {
             return Verdict::Refuse(
                 Reason::RateLimited,
                 "rate-limited: too many events from your address; slow down".into(),
@@ -386,7 +402,7 @@ impl Shared {
     /// Expire stored events and idle address records.
     pub fn purge(&self) {
         lock(&self.store).purge(unix_now());
-        lock(&self.origins).purge(Instant::now());
+        lock(&self.gate).origins.purge(Instant::now());
     }
 }
 

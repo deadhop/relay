@@ -752,7 +752,7 @@ async fn pages_on_both_listeners() {
         .starts_with("HTTP/1.1 400"));
     // Behind a trusted proxy, limits apply to the forwarded address.
     let _ws = raw_with(&r, &[("X-Forwarded-For", "203.0.113.9")]).await;
-    assert_eq!(r.shared.origins.lock().unwrap().len(), 1);
+    assert_eq!(r.shared.gate.lock().unwrap().origins.len(), 1);
     let stop = tokio::sync::watch::channel(false).1;
     server::accepted(
         &r.shared,
@@ -965,5 +965,506 @@ async fn a_reconnecting_service_gets_what_arrived_while_it_was_away() {
     service.connect().await;
     assert_eq!(wait_for(&mut notes, request.id).await.content, "while away");
     service.disconnect().await;
+    r.stop().await;
+}
+
+// Saturation (deadhop/relay#8): when the relay is full, a newcomer evicts the
+// weakest connection instead of being refused. Every client below claims its
+// own address through `X-Forwarded-For`, sent from the trusted 127.0.0.1.
+
+const PROXY: (&str, &str) = ("DEADHOP_RELAY_TRUSTED_PROXIES", "127.0.0.1");
+const NO_WAIT: (&str, &str) = ("DEADHOP_RELAY_EVICT_MIN_AGE_SECS", "0");
+
+fn as_from(r: &Running, ip: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url(r)).unwrap();
+    req.headers_mut().insert("X-Forwarded-For", ip.parse().unwrap());
+    req
+}
+
+/// A connection from `ip`, with the AUTH challenge it was sent.
+async fn from(r: &Running, ip: &str) -> (Raw, String) {
+    let tcp = TcpStream::connect(r.addr).await.unwrap();
+    let (mut ws, _) = client_async(as_from(r, ip), tcp).await.unwrap();
+    let a = next(&mut ws).await;
+    (ws, a[1].as_str().unwrap().to_string())
+}
+
+/// A quiet connection from `ip`: it never sends a thing.
+async fn quiet(r: &Running, ip: &str) -> Raw {
+    from(r, ip).await.0
+}
+
+/// An active client from `ip`: authenticated as a fresh key, subscribed to
+/// messages to it.
+async fn active(r: &Running, ip: &str) -> (Raw, Keys) {
+    let keys = Keys::generate();
+    let (mut ws, challenge) = from(r, ip).await;
+    assert_eq!(auth(&mut ws, r, &keys, &challenge).await[2], true);
+    send(&mut ws, json!(["REQ", "me", {"#p": [keys.public_key().to_hex()]}])).await;
+    assert_eq!(next(&mut ws).await, json!(["EOSE", "me"]));
+    (ws, keys)
+}
+
+/// Whether a connection from `ip` is turned away with 503.
+async fn turned_away_from(r: &Running, ip: &str) -> bool {
+    let tcp = TcpStream::connect(r.addr).await.unwrap();
+    match client_async(as_from(r, ip), tcp).await {
+        Ok(_) => false,
+        Err(e) => e.to_string().contains("503"),
+    }
+}
+
+/// Which of `socks` the relay has closed as evicted since the last look.
+async fn evicted_of(socks: &mut [Raw]) -> Vec<usize> {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut out = vec![];
+    for (i, ws) in socks.iter_mut().enumerate() {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(20), ws.next()).await {
+                Ok(Some(Ok(Message::Close(Some(f))))) if f.reason == "evicted" => {
+                    out.push(i);
+                    break;
+                }
+                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+    out
+}
+
+/// The bound eviction keeps, read under the lock admission takes.
+fn within_bound(r: &Running) -> bool {
+    let sh = &r.shared;
+    let gate = sh.gate.lock().unwrap();
+    let l = &sh.cfg.limits;
+    sh.open.load(Relaxed) <= l.max_connections + l.reserved_connections + gate.evicting
+        && gate.evicting <= crate::evict::MAX_IN_FLIGHT
+}
+
+async fn settle_open(r: &Running, want: usize) {
+    for _ in 0..500 {
+        if r.shared.open.load(Relaxed) == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("open stayed at {}, not {want}", r.shared.open.load(Relaxed));
+}
+
+/// Acceptance 1.
+#[tokio::test]
+async fn saturation_no_longer_locks_strangers_out() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            PROXY,
+            ("DEADHOP_RELAY_MAX_CONNECTIONS", "9"),
+            ("DEADHOP_RELAY_EVICT_MIN_AGE_SECS", "1"),
+        ],
+    )
+    .await;
+    // The service is there first, as it would be.
+    let (mut svc, challenge) = from(&r, "10.0.0.1").await;
+    assert_eq!(auth(&mut svc, &r, &service, &challenge).await[2], true);
+    // Every other slot taken by quiet sockets from two addresses.
+    let mut held = vec![];
+    for i in 0..8 {
+        held.push(quiet(&r, ["10.1.0.1", "10.2.0.1"][i % 2]).await);
+    }
+    assert_eq!(r.shared.open.load(Relaxed), 9);
+    // Too young to evict: a newcomer now would go on probation.
+    assert!(r.shared.gate.lock().unwrap().registry.len() == 8);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    // A stranger from a third address gets a normal slot, authenticates as a
+    // fresh key, subscribes, and receives a message addressed to it.
+    let (mut client, keys) = active(&r, "10.3.0.1").await;
+    assert_eq!(r.shared.probation.load(Relaxed), 0);
+    let reply = wrap_to(&keys.public_key(), 21059, "for you");
+    send(&mut svc, json!(["EVENT", ev(&reply)])).await;
+    assert_eq!(next(&mut svc).await[2], true);
+    assert_eq!(next(&mut client).await[2]["id"], reply.id.to_hex());
+    // Exactly one quiet socket made room, closed as evicted.
+    assert_eq!(evicted_of(&mut held).await.len(), 1);
+    let s = &r.shared.stats;
+    assert_eq!((s.evicted.load(Relaxed), s.evicted_quiet.load(Relaxed)), (1, 1));
+    assert_eq!(
+        r.shared
+            .net(crate::networks::Network::Clearnet)
+            .unwrap()
+            .evicted
+            .load(Relaxed),
+        1
+    );
+    settle_open(&r, 9).await;
+    assert_eq!(r.shared.gate.lock().unwrap().evicting, 0);
+    r.stop().await;
+}
+
+/// Acceptance 2 and 3.
+#[tokio::test]
+async fn active_clients_outrank_quiet_ones_and_crowds_go_first() {
+    let service = Keys::generate();
+    let r = start(&service, &[PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "6")]).await;
+    // A: one quiet, three active. B: one quiet, one active.
+    let (a, b) = ("10.1.0.1", "10.2.0.1");
+    let mut socks = vec![quiet(&r, a).await, quiet(&r, b).await];
+    for ip in [a, a, a, b] {
+        socks.push(active(&r, ip).await.0);
+    }
+    let tiers = {
+        let gate = r.shared.gate.lock().unwrap();
+        (gate.registry.tier_len(0), gate.registry.tier_len(1))
+    };
+    assert_eq!(tiers, (2, 4), "two quiet, four active");
+    let mut newcomers = vec![];
+    let come = |k: usize| {
+        let ip = format!("10.9.0.{k}");
+        let r = &r;
+        async move { quiet(r, &ip).await }
+    };
+    // Quiet first, the more crowded origin's quiet one first of all...
+    newcomers.push(come(1).await);
+    assert_eq!(evicted_of(&mut socks).await, [0]);
+    // ...and B's quiet one before any of A's three active ones.
+    newcomers.push(come(2).await);
+    assert_eq!(evicted_of(&mut socks).await, [1]);
+    // Then active ones, from the most crowded origin: A (3, then 2).
+    for _ in 0..2 {
+        newcomers.push(come(newcomers.len() + 1).await);
+        let gone = evicted_of(&mut socks).await;
+        assert!(gone.len() == 1 && (2..=4).contains(&gone[0]), "{gone:?}");
+    }
+    // A and B hold one each now, as much as a newcomer would: nobody is
+    // evictable, and the newcomer goes on probation.
+    newcomers.push(come(9).await);
+    assert!(evicted_of(&mut socks).await.is_empty());
+    assert_eq!(r.shared.probation.load(Relaxed), 1);
+    let s = &r.shared.stats;
+    assert_eq!((s.evicted.load(Relaxed), s.evicted_quiet.load(Relaxed)), (4, 2));
+    r.stop().await;
+}
+
+/// Acceptance 3: a newcomer from an origin that already holds k connections
+/// never evicts a connection from an origin holding k + 1 or fewer.
+#[tokio::test]
+async fn a_newcomer_never_evicts_from_an_origin_no_bigger_than_its_own() {
+    let service = Keys::generate();
+    let r = start(&service, &[PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "5")]).await;
+    let (a, c) = ("10.1.0.1", "10.3.0.1");
+    let mut socks = vec![];
+    for ip in [a, a, a, c, c] {
+        socks.push(quiet(&r, ip).await);
+    }
+    // C holds 2 (k = 2) and A holds 3 = k + 1: a third from C evicts nobody,
+    // and goes on probation.
+    let _third = quiet(&r, c).await;
+    assert!(evicted_of(&mut socks).await.is_empty());
+    assert_eq!(r.shared.probation.load(Relaxed), 1);
+    // D holds nothing (k = 0); A and C hold 3 > 1, so D's newcomer evicts.
+    let _d = quiet(&r, "10.4.0.1").await;
+    assert_eq!(evicted_of(&mut socks).await.len(), 1);
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 1);
+    r.stop().await;
+}
+
+/// Acceptance 4.
+#[tokio::test]
+async fn the_service_is_never_evicted() {
+    let service = Keys::generate();
+    let r = start(&service, &[PROXY, NO_WAIT, ("DEADHOP_RELAY_MAX_CONNECTIONS", "2")]).await;
+    // The service: the oldest connection, and silent after its AUTH. From
+    // the same address, an active client, which ranks as stronger.
+    let s = "10.5.0.1";
+    let (mut svc, challenge) = from(&r, s).await;
+    assert_eq!(auth(&mut svc, &r, &service, &challenge).await[2], true);
+    let mut socks = vec![active(&r, s).await.0];
+    assert_eq!(
+        r.shared.gate.lock().unwrap().registry.len(),
+        1,
+        "the service is not listed"
+    );
+    let _n1 = quiet(&r, "10.9.0.1").await;
+    assert_eq!(evicted_of(&mut socks).await, [0]);
+    // Only the service is left from its address: nobody is evictable.
+    let _n2 = quiet(&r, "10.9.0.2").await;
+    assert_eq!(r.shared.probation.load(Relaxed), 1);
+    send(&mut svc, json!(["REQ", "s", {"#p": [service.public_key().to_hex()]}])).await;
+    assert_eq!(next(&mut svc).await, json!(["EOSE", "s"]));
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 1);
+    r.stop().await;
+}
+
+/// Acceptance 5.
+#[tokio::test]
+async fn probation_is_never_evicted() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            PROXY,
+            NO_WAIT,
+            ("DEADHOP_RELAY_MAX_CONNECTIONS", "2"),
+            ("DEADHOP_RELAY_CONNECTIONS_PER_IP", "1"),
+            ("DEADHOP_RELAY_AUTH_GRACE_SECS", "30"),
+        ],
+    )
+    .await;
+    // A's second connection is over its address's cap: probation. Full now.
+    let a = "10.1.0.1";
+    let mut socks = vec![quiet(&r, a).await, quiet(&r, a).await];
+    assert_eq!(r.shared.probation.load(Relaxed), 1);
+    // A newcomer evicts A's ordinary connection, never the one on probation...
+    let _c = quiet(&r, "10.3.0.1").await;
+    assert_eq!(evicted_of(&mut socks).await, [0]);
+    // ...and with only probation left at A, the next newcomer evicts nobody.
+    let _d = quiet(&r, "10.4.0.1").await;
+    assert!(evicted_of(&mut socks).await.is_empty());
+    assert_eq!(r.shared.probation.load(Relaxed), 2);
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 1);
+    r.stop().await;
+}
+
+/// Acceptance 6.
+#[tokio::test]
+async fn one_origin_may_evict_only_so_many_a_minute() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            PROXY,
+            NO_WAIT,
+            ("DEADHOP_RELAY_MAX_CONNECTIONS", "6"),
+            ("DEADHOP_RELAY_EVICTIONS_PER_MIN", "2"),
+            ("DEADHOP_RELAY_AUTH_GRACE_SECS", "1"),
+        ],
+    )
+    .await;
+    let mut socks = vec![];
+    for _ in 0..6 {
+        socks.push(quiet(&r, "10.1.0.1").await);
+    }
+    // One origin keeps coming back.
+    let x = "10.7.0.1";
+    let _n1 = quiet(&r, x).await;
+    let _n2 = quiet(&r, x).await;
+    assert_eq!(evicted_of(&mut socks).await.len(), 2);
+    // Out of evictions: probation (two slots per address), then 503.
+    let mut n3 = quiet(&r, x).await;
+    let mut n4 = quiet(&r, x).await;
+    assert_eq!(r.shared.probation.load(Relaxed), 2);
+    assert!(turned_away_from(&r, x).await);
+    assert!(evicted_of(&mut socks).await.is_empty());
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 2);
+    // Probation runs out for both.
+    for ws in [&mut n3, &mut n4] {
+        assert!(next(ws).await[1].as_str().unwrap().starts_with("restricted:"));
+        assert_eq!(closes(ws).await.as_deref(), Some("full"));
+    }
+    // The guard outlives the connections: a purge does not refill it.
+    r.shared.purge();
+    let origin = crate::limits::Origin::of(x.parse().unwrap());
+    assert!(!r
+        .shared
+        .gate
+        .lock()
+        .unwrap()
+        .origins
+        .may_evict(origin, std::time::Instant::now()));
+    r.stop().await;
+}
+
+/// Acceptance 7: under a burst of newcomers against a full relay, open
+/// connections never exceed MAX + RESERVED + evictions in flight.
+#[tokio::test]
+async fn a_burst_against_a_full_relay_stays_within_the_bound() {
+    let service = Keys::generate();
+    let r = std::sync::Arc::new(
+        start(
+            &service,
+            &[
+                PROXY,
+                NO_WAIT,
+                ("DEADHOP_RELAY_MAX_CONNECTIONS", "8"),
+                ("DEADHOP_RELAY_RESERVED_CONNECTIONS", "2"),
+            ],
+        )
+        .await,
+    );
+    let mut held = vec![];
+    for i in 0..8 {
+        held.push(quiet(&r, ["10.1.0.1", "10.2.0.1"][i % 2]).await);
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = {
+        let (r, done) = (r.clone(), done.clone());
+        tokio::spawn(async move {
+            let (mut looks, mut peak) = (0u64, 0);
+            while !done.load(Relaxed) {
+                assert!(within_bound(&r), "open {}", r.shared.open.load(Relaxed));
+                peak = peak.max(r.shared.open.load(Relaxed));
+                looks += 1;
+                tokio::task::yield_now().await;
+            }
+            (looks, peak)
+        })
+    };
+    let burst: Vec<_> = (0..40)
+        .map(|i| {
+            let r = r.clone();
+            tokio::spawn(async move {
+                let tcp = TcpStream::connect(r.addr).await.unwrap();
+                client_async(as_from(&r, &format!("10.9.{i}.1")), tcp).await.ok()
+            })
+        })
+        .collect();
+    let mut kept = vec![];
+    for t in burst {
+        kept.push(t.await.unwrap());
+    }
+    done.store(true, Relaxed);
+    let (looks, peak) = watch.await.unwrap();
+    assert!(looks > 0 && peak >= 8, "{looks} looks, peak {peak}");
+    // Each attacking address keeps one: six evicted, then two newcomers on
+    // probation, and the rest turned away.
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 6);
+    assert_eq!(r.shared.probation.load(Relaxed), 2);
+    assert_eq!(kept.iter().filter(|k| k.is_some()).count(), 8);
+    settle_open(&r, 10).await;
+    assert!(within_bound(&r));
+    drop((kept, held));
+    std::sync::Arc::try_unwrap(r).ok().expect("one owner").stop().await;
+}
+
+/// Acceptance 8: after a long run of evictions and every socket closed, the
+/// counters are back at zero.
+#[tokio::test]
+async fn counters_stay_exact_through_a_thousand_connections_of_churn() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            PROXY,
+            NO_WAIT,
+            ("DEADHOP_RELAY_MAX_CONNECTIONS", "8"),
+            ("DEADHOP_RELAY_EVICTIONS_PER_MIN", "100000"),
+        ],
+    )
+    .await;
+    let h = "10.1.0.1";
+    let mut held = vec![];
+    for _ in 0..8 {
+        held.push(quiet(&r, h).await);
+    }
+    // Each round: a newcomer evicts one of H's and leaves; H fills the slot
+    // again. 500 rounds, 1,000 connections.
+    for i in 0..500 {
+        let n = quiet(&r, &format!("10.8.{}.{}", i / 200, i % 200 + 1)).await;
+        settle_open(&r, 8).await;
+        drop(n);
+        settle_open(&r, 7).await;
+        held.push(quiet(&r, h).await);
+        assert!(within_bound(&r));
+    }
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 500);
+    assert_eq!(r.shared.stats.connections_total.load(Relaxed), 1008);
+    drop(held);
+    settle_open(&r, 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sh = &r.shared;
+    assert_eq!(
+        (
+            sh.probation.load(Relaxed),
+            sh.handshakes.load(Relaxed),
+            sh.stats.connections_open.load(Relaxed)
+        ),
+        (0, 0, 0)
+    );
+    {
+        let gate = sh.gate.lock().unwrap();
+        assert_eq!((gate.evicting, gate.registry.len()), (0, 0));
+        assert_eq!(gate.origins.connected(crate::networks::Network::Clearnet), 0);
+        assert_eq!(gate.origins.conns(crate::limits::Origin::of(h.parse().unwrap())), 0);
+        for p in ["10.1.0.1", "10.8.0.1", "10.8.1.1", "10.8.2.1"] {
+            let block = crate::limits::Origin::of(p.parse().unwrap()).prefix().unwrap();
+            assert_eq!(gate.origins.in_prefix(block), 0, "{p}");
+        }
+    }
+    r.stop().await;
+}
+
+/// Acceptance 9: under the cap, nothing changes.
+#[tokio::test]
+async fn under_the_cap_quiet_connections_stay_until_idle() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            PROXY,
+            NO_WAIT,
+            ("DEADHOP_RELAY_QUIET_SECS", "0"),
+            ("DEADHOP_RELAY_MAX_CONNECTIONS", "8"),
+            ("DEADHOP_RELAY_IDLE_SECS", "2"),
+        ],
+    )
+    .await;
+    let mut socks = vec![];
+    for _ in 0..4 {
+        socks.push(quiet(&r, "10.1.0.1").await);
+    }
+    for i in 0..3 {
+        socks.push(quiet(&r, &format!("10.9.0.{i}")).await);
+    }
+    assert!(evicted_of(&mut socks).await.is_empty());
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 0);
+    // Left unread, they answer no pings: closed when idle, as before.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert_eq!(r.shared.open.load(Relaxed), 0);
+    for ws in &mut socks {
+        assert_eq!(closes(ws).await.as_deref(), Some("idle"));
+    }
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn one_peer_may_owe_only_a_few_request_heads() {
+    let service = Keys::generate();
+    let r = start(
+        &service,
+        &[
+            ("DEADHOP_RELAY_HANDSHAKES_PER_IP", "2"),
+            ("DEADHOP_RELAY_HANDSHAKE_SECS", "1"),
+        ],
+    )
+    .await;
+    // Two sockets that never send a request head hold this peer's slots.
+    let silent = [
+        TcpStream::connect(r.addr).await.unwrap(),
+        TcpStream::connect(r.addr).await.unwrap(),
+    ];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut third = TcpStream::connect(r.addr).await.unwrap();
+    let mut buf = vec![];
+    assert_eq!(third.read_to_end(&mut buf).await.unwrap_or(0), 0, "closed at once");
+    assert_eq!(r.shared.stats.connections_refused.load(Relaxed), 1);
+    // Once they time out, the peer is welcome again.
+    drop(silent);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(r.shared.peers.lock().unwrap().is_empty());
+    let _ws = raw(&r).await;
+    r.stop().await;
+
+    // Behind a trusted proxy, the proxy owes the heads for everyone: no cap.
+    let r = start(&service, &[PROXY, ("DEADHOP_RELAY_HANDSHAKES_PER_IP", "2")]).await;
+    let mut held = vec![];
+    for _ in 0..3 {
+        held.push(TcpStream::connect(r.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(r.shared.handshakes.load(Relaxed), 3);
+    assert_eq!(r.shared.stats.connections_refused.load(Relaxed), 0);
+    drop(held);
     r.stop().await;
 }

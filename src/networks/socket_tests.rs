@@ -144,7 +144,7 @@ async fn tor_clients_by_circuit_and_auth_by_onion_address() {
     assert!(tor.bytes_in.load(Relaxed) > 0 && tor.bytes_out.load(Relaxed) > 0);
     assert_eq!(tor.sessions()[0].1, 1, "the service is connected over Tor");
     assert_eq!(
-        crate::state::lock(&sh.origins).connected(Network::Tor),
+        crate::state::lock(&sh.gate).origins.connected(Network::Tor),
         2,
         "two circuits"
     );

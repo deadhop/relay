@@ -15,6 +15,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::config::{Config, Limits};
 use crate::http::{read_head_after, respond, switching, Prefixed, Request, Response};
+use crate::hub::Conn;
 use crate::limits::{Admit, Origin};
 use crate::networks::{fips, i2p, probation_share, tor, Network};
 use crate::session::{self, Admission};
@@ -194,6 +195,15 @@ pub fn origin_of(sh: &Shared, n: Network, peer: IpAddr, circuit: Option<u32>, re
     }
 }
 
+/// Whether the per-peer handshake cap applies to `peer` on `door`: on
+/// clearnet, when the peer is not a trusted proxy (a proxy reads the request
+/// head before it forwards anything, and speaks for many clients).
+pub fn owes_head(sh: &Shared, door: Door, peer: IpAddr) -> bool {
+    door == Door::Net(Network::Clearnet)
+        && sh.cfg.limits.handshakes_per_ip > 0
+        && !sh.cfg.trusted_proxies.iter().any(|p| p.to_canonical() == peer)
+}
+
 async fn handle(sh: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, door: Door, stop: watch::Receiver<bool>) {
     let lim = &sh.cfg.limits;
     let _ = s.set_nodelay(true);
@@ -206,8 +216,17 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, door: Door,
         sh.handshakes.fetch_sub(1, Relaxed);
         return turn_away(&sh, door);
     }
+    let ip = peer.ip().to_canonical();
+    let owes = owes_head(&sh, door, ip);
+    if owes && !lock(&sh.peers).enter(ip, lim.handshakes_per_ip) {
+        sh.handshakes.fetch_sub(1, Relaxed);
+        return turn_away(&sh, door);
+    }
     let head = tokio::time::timeout(Duration::from_secs(lim.handshake_secs), arrive(&mut s, door)).await;
     sh.handshakes.fetch_sub(1, Relaxed);
+    if owes {
+        lock(&sh.peers).leave(ip);
+    }
     let Ok(Ok((circuit, req, rest))) = head else {
         turn_away(&sh, door);
         let _ = respond(&mut s, Response::text(400, "bad request"), false).await;
@@ -231,6 +250,49 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, door: Door,
     }
 }
 
+/// Admit `conn` from `origin`: within the limits, by evicting a weaker
+/// connection when the relay is full, or on probation. `None`: turned away.
+/// Decided and counted under one lock, so concurrent newcomers cannot all
+/// see the same free slot, or pick the same victim.
+pub fn admit(sh: &Arc<Shared>, origin: Origin, conn: &Arc<Conn>, now: Instant) -> Option<Admission> {
+    let lim = &sh.cfg.limits;
+    let n = origin.network();
+    // An overlay's own cap: its clients are free to mint, so this bounds them.
+    let overlay = sh.cfg.adapter(n).zip(sh.net(n));
+    let net_full = overlay.is_some_and(|(a, s)| s.open.load(Relaxed) >= a.max_connections);
+    // An overlay holds at most its share of the reserved slots.
+    let share_full =
+        overlay.is_some_and(|(_, s)| s.probation.load(Relaxed) >= probation_share(lim.reserved_connections));
+    let mut gate = lock(&sh.gate);
+    let admit = gate.origins.connect(origin, &lim.caps(), now);
+    let full = sh.open.load(Relaxed) >= lim.max_connections;
+    // Full: a clearnet newcomer within its limits makes room (see `evict`).
+    let room = (admit == Admit::Open && full && overlay.is_none())
+        .then(|| gate.make_room(origin, now, &lim.rules()))
+        .flatten();
+    let probation = admit == Admit::Probation || net_full || (full && room.is_none());
+    let refused = probation
+        && (sh.probation.load(Relaxed) >= lim.reserved_connections
+            || share_full
+            || !gate.origins.take_probation(origin));
+    if refused {
+        gate.origins.disconnect(origin);
+        return None;
+    }
+    // Evictable from now on: neither on probation nor on an overlay.
+    if !probation && overlay.is_none() {
+        gate.registry.add(conn.clone(), origin);
+    }
+    let adm = Admission::new(sh.clone(), origin, probation);
+    drop(gate);
+    if let Some(quiet) = room {
+        sh.stats.evicted.fetch_add(1, Relaxed);
+        sh.stats.evicted_quiet.fetch_add(u64::from(quiet), Relaxed);
+        sh.net(n).expect("clearnet is served").evicted.fetch_add(1, Relaxed);
+    }
+    Some(adm)
+}
+
 async fn upgrade(
     sh: Arc<Shared>,
     mut s: TcpStream,
@@ -242,27 +304,14 @@ async fn upgrade(
 ) {
     let lim = &sh.cfg.limits;
     let n = origin.network();
-    let admit = lock(&sh.origins).connect(origin, lim.connections_per_ip, Instant::now());
-    // An overlay's own cap: its clients are free to mint, so this bounds them.
-    let overlay = sh.cfg.adapter(n).zip(sh.net(n));
-    let net_full = overlay.is_some_and(|(a, s)| s.open.load(Relaxed) >= a.max_connections);
-    let probation = admit == Admit::Probation || net_full || sh.open.load(Relaxed) >= lim.max_connections;
-    // An overlay holds at most its share of the reserved slots.
-    let share_full =
-        overlay.is_some_and(|(_, s)| s.probation.load(Relaxed) >= probation_share(lim.reserved_connections));
-    let full = probation
-        && (sh.probation.load(Relaxed) >= lim.reserved_connections
-            || share_full
-            || !lock(&sh.origins).take_probation(origin));
-    if full {
-        lock(&sh.origins).disconnect(origin);
+    let (conn, rx) = Conn::new(sh.next_id(), lim.queue_bytes, lim.trusted_queue_bytes);
+    let Some(adm) = admit(&sh, origin, &conn, Instant::now()) else {
         turn_away(&sh, Door::Net(n));
         let _ = respond(&mut s, Response::text(503, "this relay is full"), false).await;
         return;
-    }
-    let adm = Admission::new(sh.clone(), origin, probation);
+    };
     // A failed write shows up as a closed socket on the first read.
     let _ = s.write_all(switching(key).as_bytes()).await;
     let ws = WebSocketStream::from_raw_socket(Prefixed::new(rest, s), Role::Server, Some(ws_config(lim))).await;
-    session::run(adm, ws, req.header("host"), stop).await;
+    session::run(adm, conn, rx, ws, req.header("host"), stop).await;
 }
