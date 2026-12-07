@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod event;
+pub mod evict;
 pub mod filter;
 pub mod http;
 pub mod hub;
@@ -65,6 +66,29 @@ pub fn summary(c: &Config) -> String {
     s += &format!(
         "limits        {} connections (+{} reserved), {} per address, {} public events/min per address, pow {}\n",
         l.max_connections, l.reserved_connections, l.connections_per_ip, l.public_events_per_min, l.min_pow
+    );
+    let off = |n: u64, what: String| if n == 0 { "off".to_string() } else { what };
+    s += &format!(
+        "when full     evict after {}s, quiet after {}s, active floor {}, {}; per /24 {}, per /48 {}; handshakes per peer {}\n",
+        l.evict_min_age_secs,
+        l.quiet_secs,
+        off(
+            l.evict_active_min_crowd as u64,
+            format!("{} per address", l.evict_active_min_crowd)
+        ),
+        off(
+            u64::from(l.evictions_per_min),
+            format!("{} evictions/min per address", l.evictions_per_min)
+        ),
+        off(
+            l.connections_per_v4_prefix as u64,
+            l.connections_per_v4_prefix.to_string()
+        ),
+        off(
+            l.connections_per_v6_prefix as u64,
+            l.connections_per_v6_prefix.to_string()
+        ),
+        off(l.handshakes_per_ip as u64, l.handshakes_per_ip.to_string()),
     );
     s
 }

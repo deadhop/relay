@@ -10,8 +10,9 @@
 //! budget, so the service is never the one cut off.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify};
 
@@ -43,7 +44,14 @@ pub struct Conn {
     dead: AtomicBool,
     gone: AtomicBool,
     other: AtomicBool,
-    /// Woken when the connection must close (its queue overflowed).
+    evicted: AtomicBool,
+    /// When the connection opened.
+    pub opened: Instant,
+    /// Milliseconds after `opened` of the last message the client sent
+    /// (control frames such as pongs aside), plus one; 0 when none yet.
+    last_msg: AtomicU64,
+    /// Woken when the connection must close (its queue overflowed, or it
+    /// was evicted).
     pub kill: Notify,
 }
 
@@ -61,6 +69,9 @@ impl Conn {
             dead: AtomicBool::new(false),
             gone: AtomicBool::new(false),
             other: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
+            opened: Instant::now(),
+            last_msg: AtomicU64::new(0),
             kill: Notify::new(),
         };
         (Arc::new(c), rx)
@@ -84,6 +95,40 @@ impl Conn {
             a.push(k);
             true
         }
+    }
+
+    /// Whether the connection proved any key at all.
+    pub fn has_readers(&self) -> bool {
+        !self.readers.read().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// The client sent a message (not a control frame) at `now`.
+    pub fn heard(&self, now: Instant) {
+        let ms = now.saturating_duration_since(self.opened).as_millis();
+        self.last_msg
+            .store(u64::try_from(ms).unwrap_or(u64::MAX - 1) + 1, Relaxed);
+    }
+
+    /// Whether the client has sent nothing but control frames so far.
+    pub fn is_silent(&self) -> bool {
+        self.last_msg.load(Relaxed) == 0
+    }
+
+    /// How long since the client's last message (or since it opened).
+    pub fn idle(&self, now: Instant) -> Duration {
+        let last = self.opened + Duration::from_millis(self.last_msg.load(Relaxed).saturating_sub(1));
+        now.saturating_duration_since(last)
+    }
+
+    /// Close the connection to make room for a newcomer.
+    pub fn evict(&self) {
+        self.evicted.store(true, Relaxed);
+        self.dead.store(true, Relaxed);
+        self.kill.notify_one();
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        self.evicted.load(Relaxed)
     }
 
     /// The keys this connection proved with AUTH, whitelisted or not.
@@ -443,6 +488,24 @@ mod tests {
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
             rt.block_on(self);
         }
+    }
+
+    #[test]
+    fn a_connection_knows_when_its_client_last_spoke() {
+        let (c, _rx) = Conn::new(1, 100, 100);
+        let t = c.opened;
+        assert!(c.is_silent() && !c.has_readers() && !c.is_evicted());
+        assert_eq!(c.idle(t + Duration::from_secs(3)), Duration::from_secs(3));
+        c.heard(t + Duration::from_secs(2));
+        assert!(!c.is_silent());
+        assert_eq!(c.idle(t + Duration::from_secs(3)), Duration::from_secs(1));
+        assert_eq!(c.idle(t), Duration::ZERO, "never negative");
+        c.heard(t);
+        assert!(!c.is_silent(), "a message at the very start still counts");
+        assert!(c.add_reader([1; 32]) && c.has_readers());
+        c.evict();
+        assert!(c.is_evicted() && c.is_dead() && !c.is_gone());
+        assert!(!c.push("x".into()));
     }
 
     #[test]

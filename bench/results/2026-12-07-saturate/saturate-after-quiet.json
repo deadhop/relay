@@ -1,0 +1,152 @@
+{
+  "attack": {
+    "closed_by_relay": 319,
+    "connects": 826,
+    "held_at_end": 507,
+    "held_before_probes": 527,
+    "turned_away": 10901
+  },
+  "attack_addresses": 19,
+  "attack_sockets": 600,
+  "incumbents": {
+    "own_address": {
+      "close_reasons": {},
+      "connected": 8,
+      "still_connected_at_end": 8
+    },
+    "shared_address": {
+      "close_reasons": {},
+      "connected": 8,
+      "still_connected_at_end": 8
+    }
+  },
+  "max_connections": "512",
+  "mode": "quiet",
+  "probe_connect_ms_median": 0.483315,
+  "probe_outcomes": {
+    "served": 20
+  },
+  "probe_results": [
+    {
+      "connect_ms": 0.400688,
+      "outcome": "served",
+      "round_trip_ms": 0.423107
+    },
+    {
+      "connect_ms": 0.254222,
+      "outcome": "served",
+      "round_trip_ms": 0.394063
+    },
+    {
+      "connect_ms": 1.29761,
+      "outcome": "served",
+      "round_trip_ms": 1.658045
+    },
+    {
+      "connect_ms": 0.7167859999999999,
+      "outcome": "served",
+      "round_trip_ms": 0.739746
+    },
+    {
+      "connect_ms": 0.862502,
+      "outcome": "served",
+      "round_trip_ms": 0.793332
+    },
+    {
+      "connect_ms": 0.374644,
+      "outcome": "served",
+      "round_trip_ms": 0.302307
+    },
+    {
+      "connect_ms": 0.27418000000000003,
+      "outcome": "served",
+      "round_trip_ms": 0.5236919999999999
+    },
+    {
+      "connect_ms": 0.483315,
+      "outcome": "served",
+      "round_trip_ms": 0.361309
+    },
+    {
+      "connect_ms": 0.389477,
+      "outcome": "served",
+      "round_trip_ms": 0.34647500000000003
+    },
+    {
+      "connect_ms": 0.309181,
+      "outcome": "served",
+      "round_trip_ms": 0.306764
+    },
+    {
+      "connect_ms": 0.338682,
+      "outcome": "served",
+      "round_trip_ms": 0.307222
+    },
+    {
+      "connect_ms": 3.141849,
+      "outcome": "served",
+      "round_trip_ms": 0.43227
+    },
+    {
+      "connect_ms": 0.455312,
+      "outcome": "served",
+      "round_trip_ms": 0.445019
+    },
+    {
+      "connect_ms": 0.404476,
+      "outcome": "served",
+      "round_trip_ms": 0.645986
+    },
+    {
+      "connect_ms": 0.937957,
+      "outcome": "served",
+      "round_trip_ms": 0.751157
+    },
+    {
+      "connect_ms": 0.431268,
+      "outcome": "served",
+      "round_trip_ms": 2.601235
+    },
+    {
+      "connect_ms": 0.748031,
+      "outcome": "served",
+      "round_trip_ms": 2.72453
+    },
+    {
+      "connect_ms": 1.770448,
+      "outcome": "served",
+      "round_trip_ms": 0.24476
+    },
+    {
+      "connect_ms": 0.632984,
+      "outcome": "served",
+      "round_trip_ms": 0.6491929999999999
+    },
+    {
+      "connect_ms": 0.520271,
+      "outcome": "served",
+      "round_trip_ms": 0.68886
+    }
+  ],
+  "probe_round_trip_ms_median": 0.5236919999999999,
+  "probes": 20,
+  "probes_served": 20,
+  "relay_at_end": {
+    "connections": 544,
+    "evicted": 127,
+    "evicted_quiet": 127,
+    "probation": 32,
+    "probation_closed": 192,
+    "turned_away": 10901
+  },
+  "relay_before_probes": {
+    "connections": 544,
+    "evicted": 18,
+    "evicted_quiet": 18,
+    "probation": 32,
+    "probation_closed": 64,
+    "turned_away": 4362
+  },
+  "relay_rss_kib": 11992,
+  "version": "0.4.0"
+}

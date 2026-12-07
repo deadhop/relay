@@ -115,6 +115,10 @@ pub struct Stats {
     pub probation_closed: AtomicU64,
     /// Connections closed because they read too slowly.
     pub slow_closed: AtomicU64,
+    /// Connections closed to make room for a newcomer when the relay was full.
+    pub evicted: AtomicU64,
+    /// Of those, the ones that were quiet (no AUTH, no subscription).
+    pub evicted_quiet: AtomicU64,
     pub events_trusted: AtomicU64,
     pub events_public: AtomicU64,
     pub events_probe: AtomicU64,

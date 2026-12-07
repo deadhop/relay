@@ -160,6 +160,7 @@ pub fn stats(sh: &Shared, operator: bool) -> Value {
             .iter()
             .map(|r| (r.prefix().to_string(), json!(s.refused(*r))))
             .collect();
+        let gate = lock(&sh.gate);
         let extra = json!({
             "keys": keys,
             "refusals": refusals,
@@ -171,12 +172,16 @@ pub fn stats(sh: &Shared, operator: bool) -> Value {
             },
             "held": s.held.load(Relaxed),
             "stored": lock(&sh.store).len(),
-            "addresses_tracked": lock(&sh.origins).len(),
+            "addresses_tracked": gate.origins.len(),
             "probation": sh.probation.load(Relaxed),
             "connections_total": s.connections_total.load(Relaxed),
             "connections_refused": s.connections_refused.load(Relaxed),
             "probation_closed": s.probation_closed.load(Relaxed),
             "slow_closed": s.slow_closed.load(Relaxed),
+            "evicted": s.evicted.load(Relaxed),
+            "evicted_quiet": s.evicted_quiet.load(Relaxed),
+            "evicting": gate.evicting,
+            "evictable": gate.registry.len(),
             "auth_ok": s.auth_ok.load(Relaxed),
             "auth_failed": s.auth_failed.load(Relaxed),
             "auth_other": s.auth_other.load(Relaxed),
@@ -184,6 +189,7 @@ pub fn stats(sh: &Shared, operator: bool) -> Value {
             "bytes_out": s.bytes_out.load(Relaxed),
             "limits": limits(sh),
         });
+        drop(gate);
         v.as_object_mut()
             .expect("an object")
             .extend(extra.as_object().expect("an object").clone());
@@ -226,10 +232,11 @@ pub fn network(sh: &Shared, n: &NetStats, now: u64) -> Value {
             .map(|a| a.daemons.iter().map(ToString::to_string).collect::<Vec<_>>()),
         "connections": n.open.load(Relaxed),
         "max_connections": cap,
-        "clients": lock(&sh.origins).connected(net),
+        "clients": lock(&sh.gate).origins.connected(net),
         "services": n.sessions().iter().filter(|(_, c)| *c > 0).count(),
         "connections_total": n.total.load(Relaxed),
         "turned_away": n.turned_away.load(Relaxed),
+        "evicted": n.evicted.load(Relaxed),
         "events": n.accepted.load(Relaxed),
         "refused": n.refused_total(),
         "events_last_hour": history.iter().map(|m| m.accepted).sum::<u64>(),
@@ -248,6 +255,13 @@ fn limits(sh: &Shared) -> Value {
         "max_connections": l.max_connections,
         "reserved_connections": l.reserved_connections,
         "connections_per_ip": l.connections_per_ip,
+        "connections_per_v4_prefix": l.connections_per_v4_prefix,
+        "connections_per_v6_prefix": l.connections_per_v6_prefix,
+        "evict_min_age_secs": l.evict_min_age_secs,
+        "quiet_secs": l.quiet_secs,
+        "evict_active_min_crowd": l.evict_active_min_crowd,
+        "evictions_per_min": l.evictions_per_min,
+        "handshakes_per_ip": l.handshakes_per_ip,
         "max_subscriptions": l.max_subscriptions,
         "max_filters": l.max_filters,
         "max_message_bytes": l.max_message_bytes,
@@ -527,12 +541,13 @@ pub fn network_page(sh: &Shared, net: Network) -> Option<String> {
         None => num(u("connections")),
     };
     let tiles = format!(
-        "<div class=\"tiles\"><div class=\"tile\"><div class=\"lbl\">Connections</div><div class=\"v\">{conns}</div></div>{}{}{}{}{}</div>",
+        "<div class=\"tiles\"><div class=\"tile\"><div class=\"lbl\">Connections</div><div class=\"v\">{conns}</div></div>{}{}{}{}{}{}</div>",
         tile("Clients now", &num(u("clients")), ""),
         tile("Services", &num(u("services")), ""),
         tile("Events · hour", &short(u("events_last_hour")), ""),
         tile("Refused · hour", &short(u("refused_last_hour")), ""),
         tile("Turned away", &short(u("turned_away")), ""),
+        tile("Evicted", &short(u("evicted")), ""),
     );
     let urls: String = v["urls"]
         .as_array()
@@ -649,6 +664,35 @@ fn carries(sh: &Shared) -> String {
     }
 }
 
+/// What a full relay is doing: whether newcomers get in by evicting, and
+/// whether those evicted look like an attack (quiet) or like customers.
+fn when_full(sh: &Shared, v: &Value) -> String {
+    let n = |k: &str| v[k].as_u64().expect("a counter");
+    let (open, max) = (n("connections"), sh.cfg.limits.max_connections as u64);
+    let (evicted, quiet) = (n("evicted"), n("evicted_quiet"));
+    let verdict = if open < max {
+        "Room to spare: while connections are under the cap, nobody is evicted."
+    } else if evicted > 0 && quiet * 2 >= evicted {
+        "Full, and most of those evicted were quiet (no AUTH, no subscription): the pattern of a saturation \
+         attack. Newcomers still get in, at the expense of the quiet connections."
+    } else if evicted > 0 {
+        "Full, and most of those evicted were active clients: the relay is busy. Raise MAX_CONNECTIONS if the \
+         machine allows it."
+    } else {
+        "Full, and nothing has been evictable yet: newcomers go on probation, then are turned away."
+    };
+    format!(
+        "<h2>When full</h2><p class=\"muted sub\">{verdict}</p><div class=\"tiles\">\
+<div class=\"tile\"><div class=\"lbl\">Open / cap</div><div class=\"v\">{open}<span class=\"of\"> / {cap}</span></div></div>{}{}{}{}</div>",
+        tile("Evicted", &short(evicted), ""),
+        tile("Of them quiet", &short(quiet), ""),
+        tile("Turned away", &short(n("connections_refused")), ""),
+        tile("Probation now", &short(n("probation")), ""),
+        open = num(open),
+        cap = num(max),
+    )
+}
+
 /// The operator page: the public numbers plus the whitelist and refusals.
 pub fn operator_page(sh: &Shared) -> String {
     let v = stats(sh, true);
@@ -686,6 +730,10 @@ pub fn operator_page(sh: &Shared) -> String {
         ("closed after probation", v["probation_closed"].clone()),
         ("closed for reading too slowly", v["slow_closed"].clone()),
         (
+            "evicted to make room / of them quiet",
+            json!(format!("{} / {}", v["evicted"], v["evicted_quiet"])),
+        ),
+        (
             "AUTH whitelisted / other keys / refused",
             json!(format!("{} / {} / {}", v["auth_ok"], v["auth_other"], v["auth_failed"])),
         ),
@@ -716,13 +764,14 @@ pub fn operator_page(sh: &Shared) -> String {
         .collect();
     let body = format!(
         "<h1>{name}</h1><p class=\"lead\">Operator view. Served on its own listener without sign-in: keep it on loopback.</p>\
-{tiles}{networks}{history}<h2>Whitelist</h2><div class=\"card\"><table><thead><tr><th>Key</th><th>npub</th><th class=\"n\">Sessions</th>\
+{tiles}{full}{networks}{history}<h2>Whitelist</h2><div class=\"card\"><table><thead><tr><th>Key</th><th>npub</th><th class=\"n\">Sessions</th>\
 <th class=\"n\">Requests in</th><th class=\"n\">Published</th></tr></thead><tbody>{keys}</tbody></table></div>\
 <div class=\"cols\"><div><h2>Traffic</h2><div class=\"card\"><table><tbody>{traffic}</tbody></table></div>\
 <h2>Refusals</h2><div class=\"card\"><table><tbody>{refusals}</tbody></table></div></div>\
 <div><h2>Limits</h2><div class=\"card\"><table><tbody>{limits}</tbody></table></div></div></div>",
         name = esc(&sh.cfg.name),
         tiles = tiles(&v),
+        full = when_full(sh, &v),
         networks = network_cards(&v),
         history = history(sh),
     );
@@ -1037,5 +1086,34 @@ mod tests {
         let html = status_page(&sh);
         assert!(html.contains("2 keys its") && html.contains("v bad"));
         assert!(operator_page(&sh).contains("dot ok"));
+    }
+
+    #[test]
+    fn the_operator_can_tell_an_attack_from_a_busy_relay() {
+        let sh = crate::state::tests::shared(&Keys::generate(), &[("DEADHOP_RELAY_MAX_CONNECTIONS", "4")]);
+        let page = |open: u64, evicted: u64, quiet: u64| {
+            let mut v = stats(&sh, true);
+            v["connections"] = json!(open);
+            v["evicted"] = json!(evicted);
+            v["evicted_quiet"] = json!(quiet);
+            when_full(&sh, &v)
+        };
+        assert!(page(3, 9, 9).contains("Room to spare"));
+        assert!(page(4, 10, 5).contains("saturation"));
+        assert!(page(4, 10, 4).contains("the relay is busy"));
+        assert!(page(4, 0, 0).contains("nothing has been evictable"));
+        let v = stats(&sh, true);
+        assert_eq!(
+            (
+                &v["evicted"],
+                &v["evicting"],
+                &v["evictable"],
+                &v["limits"]["evictions_per_min"]
+            ),
+            (&json!(0), &json!(0), &json!(0), &json!(6))
+        );
+        let html = operator_page(&sh);
+        assert!(html.contains("<h2>When full</h2>") && html.contains("evicted to make room / of them quiet"));
+        assert!(html.contains("0<span class=\"of\"> / 4</span>"));
     }
 }
