@@ -1419,12 +1419,15 @@ async fn under_the_cap_quiet_connections_stay_until_idle() {
     }
     assert!(evicted_of(&mut socks).await.is_empty());
     assert_eq!(r.shared.stats.evicted.load(Relaxed), 0);
-    // Left unread, they answer no pings: closed when idle, as before.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
-    assert_eq!(r.shared.open.load(Relaxed), 0);
+    // Left unread, they answer no pings: closed when idle, as before. (A
+    // client that never read may see a reset instead of the close frame.)
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    settle_open(&r, 0).await;
     for ws in &mut socks {
-        assert_eq!(closes(ws).await.as_deref(), Some("idle"));
+        let why = closes(ws).await;
+        assert!(why.is_none() || why.as_deref() == Some("idle"), "{why:?}");
     }
+    assert_eq!(r.shared.stats.evicted.load(Relaxed), 0);
     r.stop().await;
 }
 
