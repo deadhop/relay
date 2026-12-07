@@ -1,0 +1,120 @@
+{
+  "attack": {
+    "closed_by_relay": 192,
+    "connects": 735,
+    "held_at_end": 543,
+    "held_before_probes": 543,
+    "turned_away": 7923
+  },
+  "attack_addresses": 600,
+  "attack_sockets": 600,
+  "max_connections": "512",
+  "mode": "quiet",
+  "probe_connect_ms_median": null,
+  "probe_outcomes": {
+    "turned away (503)": 20
+  },
+  "probe_results": [
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    },
+    {
+      "error": "HTTP error: 503 Service Unavailable",
+      "outcome": "turned away (503)"
+    }
+  ],
+  "probe_round_trip_ms_median": null,
+  "probes": 20,
+  "probes_served": 0,
+  "relay_at_end": {
+    "connections": 544,
+    "evicted": null,
+    "evicted_quiet": null,
+    "probation": 32,
+    "probation_closed": 192,
+    "turned_away": 7925
+  },
+  "relay_before_probes": {
+    "connections": 544,
+    "evicted": null,
+    "evicted_quiet": null,
+    "probation": 32,
+    "probation_closed": 64,
+    "turned_away": 3420
+  },
+  "relay_rss_kib": 11624,
+  "version": "0.3.1"
+}

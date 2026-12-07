@@ -36,7 +36,7 @@ use tokio_tungstenite::{client_async, WebSocketStream};
 type Ws = WebSocketStream<TcpStream>;
 
 #[derive(Default)]
-struct Counters {
+pub(crate) struct Counters {
     sent: AtomicU64,
     ok: AtomicU64,
     refused: AtomicU64,
@@ -53,7 +53,7 @@ struct Counters {
     refusals: Mutex<HashMap<String, u64>>,
 }
 
-async fn connect(port: u16, ip: &str) -> Option<Ws> {
+pub(crate) async fn connect(port: u16, ip: &str) -> Option<Ws> {
     // Retried: a burst of connects can overflow the listen backlog.
     for attempt in 0..20 {
         let mut req = format!("ws://127.0.0.1:{port}/").into_client_request().ok()?;
@@ -74,11 +74,11 @@ async fn connect(port: u16, ip: &str) -> Option<Ws> {
     None
 }
 
-fn text(v: Value) -> Message {
+pub(crate) fn text(v: Value) -> Message {
     Message::text(v.to_string())
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -86,17 +86,25 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start_relay(bin: &str, service: &Keys, port: u16, stats: u16) -> Child {
+mod saturate;
+
+pub(crate) fn start_relay(bin: &str, service: &Keys, port: u16, stats: u16) -> Child {
     let child = Command::new(bin)
         .env(
             "DEADHOP_RELAY_WHITELIST",
             format!("invoices={}", service.public_key().to_hex()),
         )
         .env("DEADHOP_RELAY_LISTEN", format!("127.0.0.1:{port}"))
-        .env("DEADHOP_RELAY_STATS_LISTEN", format!("127.0.0.1:{stats}"))
+        .env(
+            "DEADHOP_RELAY_STATS_LISTEN",
+            std::env::var("BENCH_STATS_LISTEN").unwrap_or_else(|_| format!("127.0.0.1:{stats}")),
+        )
         .env("DEADHOP_RELAY_TRUSTED_PROXIES", "127.0.0.1")
         .env("DEADHOP_RELAY_PUBLIC_URLS", format!("ws://127.0.0.1:{port}"))
-        .env("DEADHOP_RELAY_MAX_CONNECTIONS", "4096")
+        .env(
+            "DEADHOP_RELAY_MAX_CONNECTIONS",
+            std::env::var("BENCH_MAX_CONNECTIONS").unwrap_or_else(|_| "4096".into()),
+        )
         .stderr(Stdio::null())
         .spawn()
         .expect("start the relay");
@@ -105,7 +113,7 @@ fn start_relay(bin: &str, service: &Keys, port: u16, stats: u16) -> Child {
 }
 
 /// Answer the relay's NIP-42 challenge as `keys`; the AUTH event sent.
-async fn authenticate(ws: &mut Ws, port: u16, keys: &Keys) -> Event {
+pub(crate) async fn authenticate(ws: &mut Ws, port: u16, keys: &Keys) -> Event {
     let challenge = loop {
         if let Some(Ok(Message::Text(t))) = ws.next().await {
             let v: Value = serde_json::from_str(&t).unwrap();
@@ -121,7 +129,7 @@ async fn authenticate(ws: &mut Ws, port: u16, keys: &Keys) -> Event {
 }
 
 /// The service: AUTH, subscribe to its requests, answer each one.
-async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+pub(crate) async fn service(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     let mut ws = connect(port, "10.255.0.1").await.expect("service connects");
     let auth = authenticate(&mut ws, port, &keys).await;
     ws.send(text(
@@ -187,7 +195,8 @@ async fn client(port: u16, i: usize, service: PublicKey, n: usize, every: Durati
                 .unwrap()
         })
         .collect();
-    let ip = format!("10.0.{}.{}", i / 250, i % 250 + 1);
+    // Each client its own /24, as distinct customers would be.
+    let ip = format!("10.{}.{}.1", 1 + i / 250, i % 250);
     let Some(mut ws) = connect(port, &ip).await else { return };
     let auth = authenticate(&mut ws, port, &keys).await.id.to_hex();
     let (mut tx, mut rx) = ws.split();
@@ -320,7 +329,14 @@ async fn attacker(port: u16, i: usize, service: PublicKey, c: Arc<Counters>, sto
     }
 }
 
-fn rss_kib(pid: u32) -> u64 {
+pub(crate) fn rss_kib(pid: u32) -> u64 {
+    // /proc where there is one (Linux, also without ps), else ps.
+    if let Ok(st) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+        let kib = st.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+        return kib
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0);
+    }
     let out = Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
@@ -338,6 +354,9 @@ fn pct(v: &[u64], p: f64) -> f64 {
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("saturate") {
+        return saturate::run(&a[2..]).await;
+    }
     let bin = a.get(1).expect("relay binary").clone();
     let out = a.get(2).expect("output file").clone();
     let clients: usize = a.get(3).map_or(50, |s| s.parse().unwrap());
@@ -455,7 +474,7 @@ async fn service_task(port: u16, keys: Keys, c: Arc<Counters>, ready: Arc<Atomic
 }
 
 /// The relay's operator numbers, read over plain HTTP.
-async fn reqwest_stats(port: u16) -> Value {
+pub(crate) async fn reqwest_stats(port: u16) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await else { return Value::Null };
     let _ = s.write_all(b"GET /stats.json HTTP/1.1\r\nHost: x\r\n\r\n").await;
