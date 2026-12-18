@@ -21,8 +21,10 @@ git checkout main && git pull --ff-only
 git tag -a vX.Y.Z -m "deadhop relay X.Y.Z" && git push origin vX.Y.Z
 ```
 
-`release.yml` checks that the tag equals `Cargo.toml` and is on `main`, then makes a GitHub
-Release with the notes since the last tag.
+`release.yml` checks that the tag equals `Cargo.toml` and is on `main`, builds the image for amd64
+and arm64, and publishes it as `ghcr.io/deadhop/relay` tagged `X.Y.Z` and `X.Y`. Then it makes a
+GitHub Release that starts with the image pinned by digest (`image: …`), followed by the notes
+since the last tag.
 
 Third, deploy the tag. A deployment should name a `vX.Y.Z` tag rather than a bare commit. Once it
 is running, the version in the footer of the status page and in NIP-11

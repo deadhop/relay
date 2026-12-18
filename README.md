@@ -72,12 +72,13 @@ export DEADHOP_RELAY_WHITELIST="invoices=npub1…,admin=npub1…"   # deadhop's 
 ./target/release/deadhop-relay                                   # relay on :7447, operator page on 127.0.0.1:7448
 ```
 
-With Docker (the image is about 2 MB, on a `scratch` base):
+With Docker (the image is about 2 MB, on a `scratch` base). From the release after 0.4.0 on, each
+release publishes it as `ghcr.io/deadhop/relay`, for amd64 and arm64:
 
 ```sh
-docker build -t deadhop-relay .
 docker run -d -p 7447:7447 -p 127.0.0.1:7448:7448 \
-  -e DEADHOP_RELAY_WHITELIST="admin=npub1…" deadhop-relay
+  -e DEADHOP_RELAY_WHITELIST="admin=npub1…" ghcr.io/deadhop/relay:X.Y.Z
+# or build it yourself: docker build -t deadhop-relay .
 ```
 
 Without a whitelist the relay refuses to start, unless you set `DEADHOP_RELAY_PUBLIC=on`. It
