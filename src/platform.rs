@@ -129,7 +129,7 @@ pub fn relay_path(path: &str) -> Option<String> {
 /// What an address is good for, as the operator page says it.
 fn reach(url: &str, public: bool) -> &'static str {
     if crate::state::host_of(url).ends_with(".onion") {
-        "through Tor: deadhop on this device, and clients that use Tor"
+        "through Tor: deadhop with its relays through Tor, and clients that use Tor"
     } else if public {
         "everyone: customers' browsers and the service"
     } else {
@@ -173,7 +173,7 @@ relay refuses to authenticate a connection that names another address.</p>"
         steps += &format!("<li><b>Without a domain, use Tor.</b> {}</li>", p.kind.onion());
     }
     steps += "<li><b>Add the address to deadhop.</b> In the dashboard, under <b>Network › Relays</b>, add one the \
-service can use (a public or an onion address). The key below turns green once it is connected.</li>";
+service can use: a public address, or an onion one if deadhop's <b>Relays through Tor</b> setting is on. The key below turns green once it is connected.</li>";
     format!("<h2>Connect deadhop</h2><div class=\"card\">{list}<ol>{steps}</ol></div>")
 }
 
