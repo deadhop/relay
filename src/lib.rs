@@ -10,6 +10,7 @@ pub mod http;
 pub mod hub;
 pub mod limits;
 pub mod networks;
+pub mod platform;
 pub mod server;
 pub mod session;
 pub mod state;
@@ -27,6 +28,7 @@ pub const USAGE: &str = "deadhop-relay: a Nostr relay for deadhop's ContextVM tr
 usage:
   deadhop-relay [serve]   run the relay
   deadhop-relay check     read the configuration, print what it says, and exit
+  deadhop-relay ready     exit 0 if the relay running with this configuration serves
   deadhop-relay version   print the version
 
 Configuration comes from DEADHOP_RELAY_* environment variables. A whitelist is
@@ -135,6 +137,13 @@ pub async fn serve(cfg: Config) -> u8 {
     0
 }
 
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+}
+
 /// The command line. Returns the exit code.
 pub fn cli(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> u8 {
     let cmd = args.get(1).map_or("serve", String::as_str);
@@ -151,20 +160,33 @@ pub fn cli(args: &[String], get: &dyn Fn(&str) -> Option<String>) -> u8 {
             let cfg = match Config::from_env(get, &|p| std::fs::read_to_string(p)) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("deadhop-relay: {e}");
-                    return 2;
+                    let setup = platform::Setup::new(get, &e).filter(|_| cmd == "serve");
+                    return match setup.map(|s| runtime().block_on(s.serve())) {
+                        Some(Ok(())) => 0,
+                        Some(Err(e)) => {
+                            eprintln!("deadhop-relay: cannot listen: {e}");
+                            1
+                        }
+                        None => {
+                            eprintln!("deadhop-relay: {e}");
+                            2
+                        }
+                    };
                 }
             };
             if cmd == "check" {
                 print!("{}", summary(&cfg));
                 return 0;
             }
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("a tokio runtime");
-            rt.block_on(serve(cfg))
+            runtime().block_on(serve(cfg))
         }
+        "ready" => match platform::ready(get) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("deadhop-relay: not ready: {e}");
+                1
+            }
+        },
         other => {
             eprintln!("deadhop-relay: unknown command '{other}'\n\n{USAGE}");
             2

@@ -379,14 +379,22 @@ impl Shared {
     }
 
     /// The names a client reaching us through `host_header` may use in AUTH.
-    /// The configured public URLs when there are any: the Host header is the
+    /// The configured public URLs, and the platform's, when there are any: the Host header is the
     /// client's to choose, so another relay could forward our challenge and
     /// replay the answer under any name. Without them, the Host dialled.
     pub fn hosts(&self, host_header: Option<&str>) -> Vec<String> {
-        if self.cfg.public_urls.is_empty() {
+        let platform = self.cfg.platform.iter().flat_map(|p| &p.urls);
+        let known: Vec<String> = self
+            .cfg
+            .public_urls
+            .iter()
+            .chain(platform)
+            .map(|u| host_of(u))
+            .collect();
+        if known.is_empty() {
             host_header.map(host_of).into_iter().collect()
         } else {
-            self.cfg.public_urls.iter().map(|u| host_of(u)).collect()
+            known
         }
     }
 
