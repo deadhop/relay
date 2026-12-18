@@ -155,3 +155,69 @@ fn a_busy_port_exits_with_1() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot listen"));
 }
+
+#[test]
+fn a_platform_waits_for_its_settings() {
+    let mut child = relay()
+        .env("DEADHOP_RELAY_PLATFORM", "umbrel")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut next = || lines.next().unwrap().unwrap();
+    assert!(next().contains("waiting for its settings on 127.0.0.1:"));
+    let operator = next().rsplit(' ').next().unwrap().to_string();
+    assert!(next().contains("is required"));
+    let ready = || {
+        relay()
+            .arg("ready")
+            .env("DEADHOP_RELAY_STATS_LISTEN", &operator)
+            .output()
+            .unwrap()
+    };
+    let out = ready();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("waiting for its settings"));
+    let term = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    assert!(term.unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    // `check` still reports the problem, platform or not.
+    let out = relay()
+        .arg("check")
+        .env("DEADHOP_RELAY_PLATFORM", "umbrel")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn ready_once_it_serves() {
+    let mut child = relay()
+        .env("DEADHOP_RELAY_WHITELIST", KEY)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    lines.next().unwrap().unwrap();
+    let page = lines.next().unwrap().unwrap();
+    let at = page.rsplit("http://").next().unwrap().trim_end_matches('/').to_string();
+    let out = relay()
+        .arg("ready")
+        .env("DEADHOP_RELAY_STATS_LISTEN", at)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_busy_port_in_setup_mode_exits_with_1() {
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let out = relay()
+        .env("DEADHOP_RELAY_PLATFORM", "startos")
+        .env("DEADHOP_RELAY_LISTEN", busy.local_addr().unwrap().to_string())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+}

@@ -390,6 +390,11 @@ fn nav(sh: &Shared, on: Option<Network>) -> String {
 }
 
 fn layout_nav(sh: &Shared, title: &str, tag: &str, nav: &str, body: &str) -> String {
+    page(title, tag, nav, body, &footer_at(sh))
+}
+
+/// A whole page; `at` says in the footer where the relay is.
+pub fn page(title: &str, tag: &str, nav: &str, body: &str, at: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <meta http-equiv=\"refresh\" content=\"15\"><meta name=\"referrer\" content=\"no-referrer\"><title>{t} · deadhop relay</title>\
@@ -397,7 +402,7 @@ fn layout_nav(sh: &Shared, title: &str, tag: &str, nav: &str, body: &str) -> Str
 <body><header class=\"top\"><span class=\"mark\">{MARK}</span><span class=\"word\">deadhop</span><span class=\"tag\">{tag}</span>{nav}</header>\
 <main>{body}<footer>deadhop relay {VERSION} · {at} · this page refreshes every 15 seconds</footer></main></body></html>",
         t = esc(title),
-        at = esc(&footer_at(sh)),
+        at = esc(at),
     )
 }
 
@@ -763,14 +768,19 @@ pub fn operator_page(sh: &Shared) -> String {
         .map(|(k, n)| row(k, n.as_u64().map_or_else(|| n.to_string(), num)))
         .collect();
     let body = format!(
-        "<h1>{name}</h1><p class=\"lead\">Operator view. Served on its own listener without sign-in: keep it on loopback.</p>\
-{tiles}{full}{networks}{history}<h2>Whitelist</h2><div class=\"card\"><table><thead><tr><th>Key</th><th>npub</th><th class=\"n\">Sessions</th>\
+        "<h1>{name}</h1><p class=\"lead\">Operator view. {access}</p>\
+{connect}{tiles}{full}{networks}{history}<h2>Whitelist</h2><div class=\"card\"><table><thead><tr><th>Key</th><th>npub</th><th class=\"n\">Sessions</th>\
 <th class=\"n\">Requests in</th><th class=\"n\">Published</th></tr></thead><tbody>{keys}</tbody></table></div>\
 <div class=\"cols\"><div><h2>Traffic</h2><div class=\"card\"><table><tbody>{traffic}</tbody></table></div>\
 <h2>Refusals</h2><div class=\"card\"><table><tbody>{refusals}</tbody></table></div></div>\
 <div><h2>Limits</h2><div class=\"card\"><table><tbody>{limits}</tbody></table></div></div></div>",
         name = esc(&sh.cfg.name),
         tiles = tiles(&v),
+        access = match &sh.cfg.platform {
+            None => "Served on its own listener without sign-in: keep it on loopback.".to_string(),
+            Some(p) => format!("Running on {}. Keep this page to yourself.", p.kind.label()),
+        },
+        connect = crate::platform::connect(&sh.cfg),
         full = when_full(sh, &v),
         networks = network_cards(&v),
         history = history(sh),
@@ -778,7 +788,7 @@ pub fn operator_page(sh: &Shared) -> String {
     layout_nav(sh, "Operator", "relay · operator", &nav(sh, None), &body)
 }
 
-fn asset(path: &str) -> Option<Response> {
+pub fn asset(path: &str) -> Option<Response> {
     let cached = |r: Response| Some(r.header("Cache-Control", "public, max-age=86400"));
     match path {
         "/assets/relay.css" => cached(Response::new(200, "text/css; charset=utf-8", CSS)),
@@ -791,7 +801,7 @@ fn asset(path: &str) -> Option<Response> {
     }
 }
 
-fn html(body: String) -> Response {
+pub fn html(body: String) -> Response {
     Response::new(200, "text/html; charset=utf-8", body)
         .header("Content-Security-Policy", CSP)
         .header("X-Content-Type-Options", "nosniff")
@@ -822,6 +832,7 @@ pub fn route(sh: &Shared, req: &Request, operator: bool) -> Response {
         "/" => html(status_page(sh)),
         "/stats.json" => json_response(&stats(sh, operator)),
         "/health" => Response::text(200, "ok"),
+        "/ready" if operator => Response::text(200, "ready"),
         p if operator && p.starts_with("/networks/") => {
             let id = &p["/networks/".len()..];
             let net = sh.nets.iter().map(|n| n.network).find(|n| n.id() == id);

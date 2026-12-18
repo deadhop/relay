@@ -91,6 +91,19 @@ service authenticates on its own when the relay challenges it; the dashboard and
 clients must too, as their own key, to read their replies. `deploy/` has a compose file, a
 systemd unit, a Caddyfile and an example environment file.
 
+## On umbrelOS and StartOS
+
+Node platforms run the relay from a package, which tells it where it runs with
+`DEADHOP_RELAY_PLATFORM` (`umbrel` or `startos`) and which addresses the platform gives it with
+`DEADHOP_RELAY_PLATFORM_URLS`. AUTH then accepts those names as well as
+`DEADHOP_RELAY_PUBLIC_URLS`, and the operator page lists them with who can use each one. The public
+page never shows them.
+
+On a platform, a relay without usable settings does not exit. It waits in setup mode, refuses
+every connection, and its operator page says what to enter. `deadhop-relay ready` exits 0 once the
+relay serves, for a health check in an image with no shell. On umbrelOS, which gives an app one
+port, the operator listener also serves the relay at `/relay`.
+
 ## Status pages
 
 The public page (left) lists the address to connect to on each network, with uptime, connections,
@@ -164,6 +177,7 @@ exhaust a desktop's network buffers.
 ├── src/
 │   ├── bin/deadhop-relay.rs  the binary: one call into the library
 │   ├── networks/             Tor, I2P and FIPS adapters, per-network counters
+│   ├── platform.rs           umbrelOS and StartOS: addresses, setup mode, the ready command
 │   ├── config.rs             DEADHOP_RELAY_* settings and the whitelist
 │   ├── event.rs              NIP-01 events: parse, id, Schnorr signature
 │   ├── filter.rs             subscription filters

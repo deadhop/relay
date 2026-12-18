@@ -10,6 +10,7 @@ use crate::event::{hex_bytes, Key};
 use crate::evict::Rules;
 use crate::limits::Caps;
 use crate::networks::{Adapter, Network, OVERLAYS};
+use crate::platform::Platform;
 
 /// The keys this relay carries traffic for, with the operator's label for each.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -182,6 +183,8 @@ pub struct Config {
     pub limits: Limits,
     /// The overlay networks the relay is also served on (Tor, I2P, FIPS).
     pub adapters: Vec<Adapter>,
+    /// The node platform whose package runs the relay (umbrelOS, StartOS).
+    pub platform: Option<Platform>,
 }
 
 impl Config {
@@ -254,7 +257,7 @@ pub fn whitelist(inline: Option<&str>, file: Option<&str>) -> Result<Whitelist, 
     Ok(wl)
 }
 
-type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub type Get<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The NIP-11 `attributes` a relay advertises unless told otherwise.
 pub const ATTRIBUTES: [&str; 2] = ["Deadhop", "ContextVM"];
@@ -307,7 +310,7 @@ fn flag(get: Get, name: &str, default: bool) -> Result<bool, String> {
     }
 }
 
-fn addr(get: Get, name: &str, default: &str) -> Result<Option<SocketAddr>, String> {
+pub fn addr(get: Get, name: &str, default: &str) -> Result<Option<SocketAddr>, String> {
     let v = get(name).unwrap_or_else(|| default.into());
     match v.trim() {
         "" | "off" => Ok(None),
@@ -318,7 +321,7 @@ fn addr(get: Get, name: &str, default: &str) -> Result<Option<SocketAddr>, Strin
     }
 }
 
-fn csv(get: Get, name: &str) -> Vec<String> {
+pub fn csv(get: Get, name: &str) -> Vec<String> {
     get(name)
         .unwrap_or_default()
         .split(',')
@@ -338,7 +341,7 @@ fn ips(get: Get, name: &str) -> Result<Vec<IpAddr>, String> {
 
 /// The `ws://` or `wss://` addresses in `name`, each on network `n` when it
 /// is an overlay (`.onion`, `.i2p`, `.fips`).
-fn urls(get: Get, name: &str, n: Network) -> Result<Vec<String>, String> {
+pub fn urls(get: Get, name: &str, n: Network) -> Result<Vec<String>, String> {
     let urls = csv(get, name);
     for u in &urls {
         if !(u.starts_with("ws://") || u.starts_with("wss://")) {
@@ -489,6 +492,7 @@ impl Config {
             allow_probe: flag(get, "DEADHOP_RELAY_ALLOW_PROBE", true)?,
             limits,
             adapters,
+            platform: Platform::from_env(get)?,
         })
     }
 }

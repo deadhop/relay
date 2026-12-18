@@ -18,6 +18,7 @@ use crate::http::{read_head_after, respond, switching, Prefixed, Request, Respon
 use crate::hub::Conn;
 use crate::limits::{Admit, Origin};
 use crate::networks::{fips, i2p, probation_share, tor, Network};
+use crate::platform::{relay_path, Kind};
 use crate::session::{self, Admission};
 use crate::state::{lock, Shared};
 use crate::web;
@@ -227,10 +228,20 @@ async fn handle(sh: Arc<Shared>, mut s: TcpStream, peer: SocketAddr, door: Door,
     if owes {
         lock(&sh.peers).leave(ip);
     }
-    let Ok(Ok((circuit, req, rest))) = head else {
+    let Ok(Ok((circuit, mut req, rest))) = head else {
         turn_away(&sh, door);
         let _ = respond(&mut s, Response::text(400, "bad request"), false).await;
         return;
+    };
+    // umbrelOS gives an app one port: the operator page, with the relay under
+    // a path of its own (the only one its login does not cover).
+    let on_umbrel = sh.cfg.platform.as_ref().is_some_and(|p| p.kind == Kind::Umbrel);
+    let door = match relay_path(&req.path) {
+        Some(path) if door == Door::Operator && on_umbrel && sh.cfg.listen.is_some() => {
+            req.path = path;
+            Door::Net(Network::Clearnet)
+        }
+        _ => door,
     };
     let Door::Net(n) = door else {
         let _ = respond(&mut s, web::route(&sh, &req, true), req.method == "HEAD").await;
