@@ -14,7 +14,8 @@ services:
     mem_limit: 256m
     ulimits:
       nofile: { soft: 65536, hard: 65536 }
-    # Empty values mean the relay's defaults (see the configuration docs).
+    # Empty values mean the relay's defaults (see the configuration docs), except
+    # the two marked below, whose fallbacks fit mem_limit.
     environment:
       DEADHOP_RELAY_WHITELIST: ${DEADHOP_RELAY_WHITELIST:-}
       DEADHOP_RELAY_PUBLIC: ${DEADHOP_RELAY_PUBLIC:-}
@@ -22,7 +23,10 @@ services:
       # Behind a reverse proxy, believe its X-Forwarded-For.
       DEADHOP_RELAY_TRUSTED_PROXIES: ${DEADHOP_RELAY_TRUSTED_PROXIES:-}
       DEADHOP_RELAY_NAME: ${DEADHOP_RELAY_NAME:-}
-      DEADHOP_RELAY_MAX_CONNECTIONS: ${DEADHOP_RELAY_MAX_CONNECTIONS:-}
+      # Fits mem_limit 256m: 1,000 stored events at the 128 KiB message cap is
+      # about 125 MiB (the defaults, 20,000 and 512, are sized for 512 MiB).
+      DEADHOP_RELAY_STORE_MAX_EVENTS: ${DEADHOP_RELAY_STORE_MAX_EVENTS:-1000}
+      DEADHOP_RELAY_MAX_CONNECTIONS: ${DEADHOP_RELAY_MAX_CONNECTIONS:-256}
       DEADHOP_RELAY_RESERVED_CONNECTIONS: ${DEADHOP_RELAY_RESERVED_CONNECTIONS:-}
       DEADHOP_RELAY_CONNECTIONS_PER_IP: ${DEADHOP_RELAY_CONNECTIONS_PER_IP:-}
       DEADHOP_RELAY_CONNECTIONS_PER_V4_PREFIX: ${DEADHOP_RELAY_CONNECTIONS_PER_V4_PREFIX:-}

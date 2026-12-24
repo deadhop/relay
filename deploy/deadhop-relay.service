@@ -7,6 +7,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Fits MemoryMax=256M: 1,000 stored events at the 128 KiB message cap is about
+# 125 MiB (the defaults, 20,000 and 512, are sized for 512 MiB). Values in the
+# EnvironmentFile override these.
+Environment=DEADHOP_RELAY_STORE_MAX_EVENTS=1000
+Environment=DEADHOP_RELAY_MAX_CONNECTIONS=256
 EnvironmentFile=/etc/deadhop-relay.env
 ExecStart=/usr/local/bin/deadhop-relay
 Restart=always
